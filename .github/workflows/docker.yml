@@ -3,13 +3,10 @@ name: Build Docker Image
 on:
   workflow_dispatch:
   push:
+    tags:
+      - '*'
     branches:
       - master
-    paths:
-      - Dockerfile
-      - .dockerignore
-      - backend/**
-      - .github/workflows/docker.yml
 
 permissions:
   contents: read
@@ -54,6 +51,7 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
+            type=ref,event=tag
             type=raw,value=latest
             type=sha,prefix=sha-
 
