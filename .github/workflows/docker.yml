@@ -26,6 +26,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve backend package version
+        id: pkg
+        shell: bash
+        run: |
+          version="$(node -p "require('./backend/package.json').version")"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Resolve frontend release
         id: frontend
         shell: bash
@@ -50,8 +58,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.pkg.outputs.version }}
           tags: |
             type=ref,event=tag
+            type=raw,value=${{ steps.pkg.outputs.version }}
             type=raw,value=latest
             type=sha,prefix=sha-
 
