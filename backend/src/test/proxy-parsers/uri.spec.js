@@ -6,6 +6,37 @@ import { UUID, parseAll, parseOne, expectSubset } from './helpers';
 
 describe('Proxy URI parser coverage', function () {
     describe('generic URIs', function () {
+        it('parses NaiveProxy HTTPS and QUIC links in Base64 subscriptions', function () {
+            const headers = 'X-Example: a:b\r\nX-Other: two';
+            const input = [
+                'naive+https://proxy.example.com#Naive%20Default',
+                'naive+quic://a%40b:p%40ss%3A%23@[2001:db8::1]:8443/?extra-headers=' +
+                    encodeURIComponent(headers) +
+                    '#QUIC',
+            ].join('\n');
+            const proxies = parseAll(Base64.encode(input));
+            expect(proxies).to.have.length(2);
+            expect(proxies[0]).to.include({
+                name: 'Naive Default',
+                type: 'naive',
+                server: 'proxy.example.com',
+                port: 443,
+                protocol: 'https',
+                tls: true,
+            });
+            expect(proxies[0]).not.to.have.property('username');
+            expect(proxies[1]).to.include({
+                name: 'QUIC',
+                type: 'naive',
+                server: '2001:db8::1',
+                port: 8443,
+                protocol: 'quic',
+                username: 'a@b',
+                password: 'p@ss:#',
+                'extra-headers': headers,
+            });
+        });
+
         it('parses HTTPS URIs with implicit default port', function () {
             const proxy = parseOne(
                 'https://alice:pa%24%24@https.example.com#HTTPS%20Default',
@@ -92,6 +123,7 @@ describe('Proxy URI parser coverage', function () {
                 port: 8388,
                 cipher: 'aes-128-gcm',
                 password: 'secret',
+                udp: true,
                 plugin: 'obfs',
                 'plugin-opts': {
                     mode: 'http',
@@ -117,6 +149,23 @@ describe('Proxy URI parser coverage', function () {
                 cipher: 'aes-128-gcm',
                 password: 'aa>',
             });
+        });
+
+        it('disables shadowsocks UDP for explicit false query values', function () {
+            const userInfo = encodeURIComponent(
+                Base64.encode('aes-128-gcm:secret'),
+            );
+
+            expect(
+                parseOne(
+                    `ss://${userInfo}@ss.example.com:8388?udp=0#SS%20UDP%200`,
+                ).udp,
+            ).to.equal(false);
+            expect(
+                parseOne(
+                    `ss://${userInfo}@ss.example.com:8388?udp=false#SS%20UDP%20False`,
+                ).udp,
+            ).to.equal(false);
         });
 
         it('parses SIP002 plain shadowsocks userinfo with percent-encoded credentials', function () {
@@ -423,6 +472,80 @@ describe('Proxy URI parser coverage', function () {
             expect(proxy.network).to.equal(undefined);
         });
 
+        it('parses Mieru simple links with paired ports and protocols', function () {
+            const proxies = parseAll(
+                [
+                    'mierus://user%3Aname:p%40ss@[2001:db8::1]?port=443&port=8000-8002&protocol=TCP&protocol=UDP&profile=Default&multiplexing=MULTIPLEXING_HIGH&handshake-mode=HANDSHAKE_NO_WAIT&traffic-pattern=CI%2B%2FAQ%3D%3D#Mieru%20Node',
+                    'mierus://user:pass@example.com?port=8443&port=8444&protocol=TCP&protocol=TCP&profile=Other+Node',
+                ].join('\n'),
+            );
+
+            expect(proxies.map((proxy) => proxy.name)).to.deep.equal([
+                'Mieru Node:443/TCP',
+                'Mieru Node:8000-8002/UDP',
+                'Other Node:8443/TCP',
+                'Other Node:8444/TCP',
+            ]);
+            expectSubset(proxies[0], {
+                type: 'mieru',
+                server: '2001:db8::1',
+                username: 'user:name',
+                password: 'p@ss',
+                port: 443,
+                transport: 'TCP',
+                udp: true,
+                multiplexing: 'MULTIPLEXING_HIGH',
+                'handshake-mode': 'HANDSHAKE_NO_WAIT',
+                'traffic-pattern': 'CI+/AQ==',
+            });
+            expectSubset(proxies[1], {
+                'port-range': '8000-8002',
+                transport: 'UDP',
+            });
+            expect(proxies[1]).not.to.have.property('port');
+        });
+
+        it('normalizes Mieru protocols and falls back to transport', function () {
+            const proxies = parseAll(
+                [
+                    'mierus://user:pass@example.com?udp=1&transport=tcp&port=44147&profile=🇰🇷kr_mieru&user-hint-is-mandatory=1',
+                    'mierus://user:pass@example.com?port=443&transport=tcp&protocol=udp&profile=Explicit',
+                ].join('\n'),
+            );
+
+            expect(proxies).to.have.length(2);
+            expectSubset(proxies[0], {
+                name: '🇰🇷kr_mieru',
+                port: 44147,
+                transport: 'TCP',
+            });
+            expectSubset(proxies[1], { transport: 'UDP' });
+        });
+
+        it('rejects an entire Mieru link if any port binding is invalid', function () {
+            const before =
+                'mierus://user:pass@example.com?port=1&protocol=TCP&profile=First';
+            const after =
+                'mierus://user:pass@example.com?port=65535-65535&protocol=UDP&profile=Last';
+
+            for (const [port, protocol] of [
+                ['443-', 'TCP'],
+                ['0', 'TCP'],
+                ['65536', 'UDP'],
+                ['0-443', 'TCP'],
+                ['443-65536', 'UDP'],
+                ['444-443', 'TCP'],
+                ['443', 'QUIC'],
+            ]) {
+                const invalid = `mierus://user:pass@example.com?port=443&port=${port}&protocol=TCP&protocol=${protocol}`;
+                const proxies = parseAll([before, invalid, after].join('\n'));
+                expect(
+                    proxies.map((proxy) => proxy.name),
+                    `${port}/${protocol}`,
+                ).to.deep.equal(['First', 'Last']);
+            }
+        });
+
         it('parses Hysteria URIs with fallback SNI and throughput fields', function () {
             const proxy = parseOne(
                 'hy://hysteria.example.com:8443?auth=token&peer=sni.example.com&alpn=h3,h2&mport=2000,3000&obfsParam=mask&upmbps=10&downmbps=20&insecure=1#Hysteria',
@@ -542,12 +665,14 @@ describe('Proxy URI parser coverage', function () {
             });
         });
 
-        it('rejects Hysteria2 salamander obfs without obfs-password', function () {
-            const proxies = parseAll(
-                'hy2://hy2-secret@hy2.example.com:443?obfs=salamander#Hy2%20Missing%20Password',
-            );
+        it('rejects Hysteria2 obfs modes without obfs-password', function () {
+            for (const obfs of ['salamander', 'gecko']) {
+                const proxies = parseAll(
+                    `hy2://hy2-secret@hy2.example.com:443?obfs=${obfs}#Hy2%20Missing%20Password`,
+                );
 
-            expect(proxies).to.deep.equal([]);
+                expect(proxies).to.be.empty;
+            }
         });
 
         it('parses TUIC URIs with colon-containing passwords and booleans', function () {
@@ -677,6 +802,37 @@ describe('Proxy URI parser coverage', function () {
                 {
                     server: '2001:db8::1',
                     port: 443,
+                },
+            );
+        });
+
+        it('keeps the trojan name when there is no query string', function () {
+            expectSubset(
+                parseOne(
+                    'trojan://trojan-pass@trojan.example.com:8443#My%20Node',
+                ),
+                {
+                    server: 'trojan.example.com',
+                    port: 8443,
+                    name: 'My Node',
+                },
+            );
+            expectSubset(
+                parseOne(
+                    'trojan://trojan-pass@trojan.example.com#Default%20Port',
+                ),
+                {
+                    server: 'trojan.example.com',
+                    port: 443,
+                    name: 'Default Port',
+                },
+            );
+            expectSubset(
+                parseOne('trojan://trojan-pass@[2001:db8::2]#IPv6%20Name'),
+                {
+                    server: '2001:db8::2',
+                    port: 443,
+                    name: 'IPv6 Name',
                 },
             );
         });

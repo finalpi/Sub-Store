@@ -1,6 +1,7 @@
 import _ from 'lodash';
+import $ from '@/core/app';
 import YAML from '@/utils/yaml';
-import { isIPv4, isIPv6 } from '@/utils';
+import { isIPv4, isIPv6, isNotBlank } from '@/utils';
 import { normalizeClashYaml } from '@/core/proxy-utils/preprocessors';
 
 export class Result {
@@ -30,6 +31,78 @@ export class Result {
 export function isPresent(obj, attr) {
     const data = _.get(obj, attr);
     return typeof data !== 'undefined' && data !== null;
+}
+
+export function parseUdpFlag(value) {
+    if (value == null) return;
+    if (typeof value === 'string') value = value.trim().toLowerCase();
+    return [true, 1, '1', 'true', 'on'].includes(value);
+}
+
+export function getUdpOverTcpOptions(proxy) {
+    const version = proxy['udp-over-tcp-version'];
+    return {
+        udp: parseUdpFlag(proxy.udp),
+        uot: parseUdpFlag(proxy['udp-over-tcp'] ?? proxy.uot),
+        version:
+            typeof version === 'string' && /^\d+$/.test(version.trim())
+                ? Number(version)
+                : version,
+    };
+}
+
+export function quoteProxyValue(value) {
+    return `"${String(value).replace(/["\\]/g, '\\$&')}"`;
+}
+
+export function quoteSnellPsk(value) {
+    const psk = String(value);
+    // 旧配置保留中间的字面反斜杠。双引号或末尾反斜杠需要成对转义。
+    return psk.includes('"') || psk.endsWith('\\')
+        ? quoteProxyValue(psk)
+        : `"${psk}"`;
+}
+
+export function supportsVlessTransportSecurity(proxy) {
+    const { network, flow, encryption } = proxy;
+    const reality = proxy['reality-opts'];
+    const secure = Boolean(proxy.tls || reality);
+
+    if (network === 'ws' && reality) return false;
+    if (network === 'grpc') return secure && !flow;
+    if (!flow) return true;
+
+    const encrypted = isNotBlank(encryption) && encryption.trim() !== 'none';
+    return encrypted || (secure && !['ws', 'xhttp'].includes(network));
+}
+
+export function isTrojanGrpcH2c(proxy) {
+    return (
+        proxy.type === 'trojan' &&
+        proxy.network === 'grpc' &&
+        proxy.tls === false &&
+        !proxy['reality-opts']
+    );
+}
+
+export function supportsTrustTunnelClientRandomOptions(proxy, targetPlatform) {
+    if (
+        proxy.type !== 'trusttunnel' ||
+        ['surge', 'surgemac', 'json'].includes(targetPlatform.toLowerCase())
+    ) {
+        return true;
+    }
+    const field = ['client-random-auth-key', 'client-random-prefix'].find(
+        (key) => isPresent(proxy, key),
+    );
+    if (!field) return true;
+
+    $.error(
+        `Target platform ${targetPlatform} does not support ${field} for TrustTunnel proxy ${
+            proxy.name || `${proxy.server}:${proxy.port}`
+        }. Proxy has been filtered.`,
+    );
+    return false;
 }
 
 export function isShadowsocksOverTls(proxy) {
@@ -184,7 +257,21 @@ export function getWireGuardAddressWithCIDR(proxy = {}, family = 'ipv4') {
     }`;
 }
 
-export function produceProxyListOutput(list, type, opts = {}) {
+export function produceProxyListOutput(
+    list,
+    type,
+    opts = {},
+    { preserveEcn = false } = {},
+) {
+    if (!preserveEcn) {
+        list = list.map((proxy) => {
+            if (!Object.hasOwn(proxy, 'ecn')) return proxy;
+            const config = { ...proxy };
+            delete config.ecn;
+            return config;
+        });
+    }
+
     if (type === 'internal') return list;
 
     if (opts.prettyYaml || opts['pretty-yaml']) {

@@ -1,3 +1,4 @@
+import { resolveCollectionSubscriptions } from '@/utils/collection-subscriptions';
 import $ from '@/core/app';
 import {
     ARTIFACTS_KEY,
@@ -288,6 +289,7 @@ async function produceArtifact({
     noCache,
     noFlow,
     all,
+    includeRaw,
 }) {
     platform = platform || 'JSON';
 
@@ -307,10 +309,10 @@ async function produceArtifact({
             sub.ignoreFailedRemoteSub,
         );
         const skipFlow = noFlow || sub.noFlow;
+        let sourceRaw = [];
 
         try {
             let raw;
-            let sourceRaw;
             if (
                 content &&
                 !['localFirst', 'remoteFirst'].includes(mergeSources)
@@ -443,7 +445,15 @@ async function produceArtifact({
                 }
             }
             if (produceType === 'raw') {
-                return JSON.stringify((Array.isArray(raw) ? raw : [raw]).flat());
+                const result = JSON.stringify(
+                    (Array.isArray(raw) ? raw : [raw]).flat(),
+                );
+                return includeRaw
+                    ? {
+                          result,
+                          raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                      }
+                    : result;
             }
             // parse proxies
             let proxies = (Array.isArray(raw) ? raw : [raw])
@@ -485,12 +495,18 @@ async function produceArtifact({
                 exist[proxy.name] = true;
             }
             // produce
-            return ProxyUtils.produce(
+            const result = ProxyUtils.produce(
                 proxies,
                 platform,
                 produceType,
                 produceOpts,
             );
+            return includeRaw
+                ? {
+                      result,
+                      raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                  }
+                : result;
         } catch (err) {
             if (!shouldFallbackIgnoreFailedRemoteSub(subIgnoreFailedRemoteSub)) {
                 throw err;
@@ -511,41 +527,34 @@ async function produceArtifact({
                 `订阅 ${sub.name} 启用兜底后返回空结果: ${err.message ?? err}`,
             );
 
-            return buildEmptySubscriptionOutput({
+            const result = buildEmptySubscriptionOutput({
                 platform,
                 produceType,
                 produceOpts,
             });
+            return includeRaw
+                ? {
+                      result,
+                      raw: Array.isArray(sourceRaw) ? sourceRaw : [sourceRaw],
+                  }
+                : result;
         }
     } else if (['collection', 'col'].includes(type)) {
         const allSubs = $.read(SUBS_KEY);
         const allCols = $.read(COLLECTIONS_KEY);
         const collection = findByName(allCols, name);
         if (!collection) throw new Error(`找不到组合订阅 ${name}`);
-        const subnames = [...collection.subscriptions];
-        let subscriptionTags = collection.subscriptionTags;
-        if (Array.isArray(subscriptionTags) && subscriptionTags.length > 0) {
-            allSubs.forEach((sub) => {
-                if (
-                    Array.isArray(sub.tag) &&
-                    sub.tag.length > 0 &&
-                    !subnames.includes(sub.name) &&
-                    sub.tag.some((tag) => subscriptionTags.includes(tag))
-                ) {
-                    subnames.push(sub.name);
-                }
-            });
-        }
+        const subnames = resolveCollectionSubscriptions(collection, allSubs);
         const collectionIgnoreFailedRemoteSub = resolveIgnoreFailedRemoteSubMode(
             ignoreFailedRemoteSub,
             collection.ignoreFailedRemoteSub,
         );
         const skipFlow = noFlow || collection.noFlow;
+        const rawResults = {};
 
         try {
             const results = {};
             const errors = {};
-            const rawResults = {};
             let processed = 0;
 
             await Promise.all(
@@ -797,12 +806,13 @@ async function produceArtifact({
                 }
                 exist[proxy.name] = true;
             }
-            return ProxyUtils.produce(
+            const result = ProxyUtils.produce(
                 proxies,
                 platform,
                 produceType,
                 produceOpts,
             );
+            return includeRaw ? { result, raw: rawResults } : result;
         } catch (err) {
             if (
                 !shouldFallbackIgnoreFailedRemoteSub(
@@ -829,11 +839,12 @@ async function produceArtifact({
                 }`,
             );
 
-            return buildEmptySubscriptionOutput({
+            const result = buildEmptySubscriptionOutput({
                 platform,
                 produceType,
                 produceOpts,
             });
+            return includeRaw ? { result, raw: rawResults } : result;
         }
     } else if (type === 'rule') {
         const allRules = $.read(RULES_KEY);
@@ -1119,7 +1130,8 @@ function shouldSyncArtifact(artifact, { skipCronArtifacts = false } = {}) {
 
 async function syncArtifacts(options = {}) {
     $.info('开始同步所有远程配置...');
-    const allArtifacts = $.read(ARTIFACTS_KEY);
+    // Generation and upload may overlap edits. Don't mutate the live records.
+    const allArtifacts = $.read(ARTIFACTS_KEY).map((item) => ({ ...item }));
     const files = {};
 
     try {
@@ -1253,7 +1265,30 @@ async function syncArtifacts(options = {}) {
             invalid,
         });
 
-        $.write(allArtifacts, ARTIFACTS_KEY);
+        const completed = new Set([...uploaded, ...producedWithoutUpload]);
+        const results = new Map(
+            allArtifacts
+                .filter((item) => completed.has(item.name))
+                .map((item) => [item.name, item]),
+        );
+        const latest = $.read(ARTIFACTS_KEY);
+        const next = latest.map((item) => {
+            const result = results.get(item.name);
+            if (
+                !result ||
+                result.source !== item.source ||
+                result.type !== item.type
+            ) {
+                return item;
+            }
+            const patched = { ...item, updated: result.updated };
+            if (result.url) patched.url = result.url;
+            else delete patched.url;
+            return patched;
+        });
+        if (next.some((item, index) => item !== latest[index])) {
+            $.write(next, ARTIFACTS_KEY);
+        }
         $.info('同步配置执行完成');
 
         if (invalid.length > 0) {

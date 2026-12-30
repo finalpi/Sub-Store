@@ -5,6 +5,9 @@ import { COLLECTIONS_KEY, FILES_KEY, SUBS_KEY } from '@/constants';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
 const VLESS_WS = `vless://${UUID}@1.1.1.1:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws&sni=sni.example.com#VLESS%20WS`;
+const VLESS_XHTTP = `vless://${UUID}@192.0.2.1:443?security=tls&type=xhttp&path=%2Fxhttp&sni=sni.example.com#VLESS%20XHTTP`;
+const VLESS_HTTP_UPGRADE = `vless://${UUID}@192.0.2.2:443?security=tls&type=httpupgrade&path=%2Fupgrade&sni=sni.example.com#VLESS%20HTTPUpgrade`;
+const VLESS_H2 = `vless://${UUID}@192.0.2.3:443?security=tls&type=http&path=%2Fh2&sni=sni.example.com#VLESS%20H2`;
 
 let $;
 let openApi;
@@ -104,14 +107,14 @@ function createResponse(routePath) {
     };
 }
 
-async function requestDownloadSubscription(query) {
+async function requestDownloadSubscription(query, headers = {}) {
     const handler = getHandler('/download/:name');
     const res = createResponse('/download/:name');
 
     await handler(
         {
             body: {},
-            headers: {},
+            headers,
             method: 'GET',
             params: { name: 'local-vless' },
             path: '/download/local-vless',
@@ -149,14 +152,14 @@ async function downloadCollection(query) {
     return res.sent;
 }
 
-async function requestDownloadCollection(query) {
+async function requestDownloadCollection(query, headers = {}) {
     const handler = getHandler('/download/collection/:name');
     const res = createResponse('/download/collection/:name');
 
     await handler(
         {
             body: {},
-            headers: {},
+            headers,
             method: 'GET',
             params: { name: 'local-col' },
             path: '/download/collection/local-col',
@@ -329,6 +332,212 @@ describe('download routes', function () {
         const res = await requestSubscriptionFlow({ noFlow: 'false' });
         expect(res.statusCode).to.equal(400);
         expect(res.sent.error.code).to.equal('NO_FLOW_INFO');
+    });
+
+    it('reads subUserinfo from an internal file for a local subscription', async function () {
+        const usage =
+            'upload=1024; download=10240; total=102400; expire=4115721600';
+        state[FILES_KEY] = [{ name: 'a', source: 'local', content: usage }];
+        state[SUBS_KEY][0].subUserinfo = '/api/file/a';
+        state[COLLECTIONS_KEY][0].firstSubFlow = true;
+
+        const res = await requestSubscriptionFlow({});
+        expect(res.statusCode).to.equal(200);
+        expect(res.sent.data.usage).to.deep.equal({
+            upload: 1024,
+            download: 10240,
+        });
+        expect(res.sent.data.total).to.equal(102400);
+        expect(res.sent.data.expires).to.equal(4115721600);
+
+        for (const request of [
+            requestDownloadSubscription,
+            requestDownloadCollection,
+        ]) {
+            const download = await request({ target: 'JSON' });
+            expect(download.headers['subscription-userinfo']).to.equal(usage);
+        }
+    });
+
+    for (const [target, request] of [
+        ['subscription', requestDownloadSubscription],
+        ['collection', requestDownloadCollection],
+    ]) {
+        it(`respects URL #noFlow for an internal usage file on ${target} downloads`, async function () {
+            state[SUBS_KEY][0] = {
+                name: 'local-vless',
+                source: 'remote',
+                url: '/api/file/nodes#noFlow',
+                subUserinfo: '/api/file/usage',
+            };
+            state[COLLECTIONS_KEY][0].firstSubFlow = true;
+            state[FILES_KEY] = [
+                { name: 'nodes', source: 'local', content: VLESS_WS },
+                {
+                    name: 'usage',
+                    source: 'local',
+                    content:
+                        'upload=1; download=2; total=10; plan_name=Pro; app_url=https://example.test',
+                },
+            ];
+
+            const res = await request({ target: 'JSON' });
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers).not.to.have.property('subscription-userinfo');
+            expect(res.headers).not.to.have.property('plan-name');
+            expect(res.headers).not.to.have.property('profile-web-page-url');
+        });
+    }
+
+    it('keeps collection flow info when its first subscription has URL #noFlow', async function () {
+        state[SUBS_KEY][0] = {
+            name: 'local-vless',
+            source: 'remote',
+            url: '/api/file/nodes#noFlow',
+            subUserinfo: 'upload=1; download=2; total=10; plan_name=Child',
+        };
+        state[FILES_KEY] = [
+            { name: 'nodes', source: 'local', content: VLESS_WS },
+        ];
+        const collection = state[COLLECTIONS_KEY][0];
+        collection.firstSubFlow = true;
+        collection.subUserinfo = 'upload=3; download=4; total=20';
+
+        const res = await requestDownloadCollection({ target: 'JSON' });
+        expect(res.headers['subscription-userinfo']).to.equal(
+            collection.subUserinfo,
+        );
+        expect(res.headers).not.to.have.property('plan-name');
+    });
+
+    it('uses processed file content for flowUrl and collection subUserinfo', async function () {
+        const path = '/api/file/flow%20info';
+        state[FILES_KEY] = [
+            {
+                name: 'flow info',
+                source: 'local',
+                content: 'download=5',
+                process: [
+                    {
+                        type: 'Script Operator',
+                        args: {
+                            mode: 'script',
+                            content: "$content += '; total=20'",
+                        },
+                    },
+                ],
+            },
+            { name: 'nodes', source: 'local', content: VLESS_WS },
+        ];
+        const sub = state[SUBS_KEY][0];
+        sub.source = 'remote';
+        sub.url = `/api/file/nodes#flowUrl=${encodeURIComponent(path)}`;
+        state[COLLECTIONS_KEY][0].subUserinfo = path;
+
+        const flow = await requestSubscriptionFlow({});
+        expect(flow.sent.data.usage.download).to.equal(5);
+        expect(flow.sent.data.total).to.equal(20);
+        const collection = await requestDownloadCollection({ target: 'JSON' });
+        expect(collection.headers['subscription-userinfo']).to.equal(
+            'download=5; total=20',
+        );
+    });
+
+    it('ignores missing or invalid flow files without forwarding their contents', async function () {
+        state[FILES_KEY] = [
+            { name: 'bad', source: 'local', content: 'other=value' },
+        ];
+        for (const name of ['missing', 'bad']) {
+            state[SUBS_KEY][0].subUserinfo = `/api/file/${name}`;
+            const flow = await requestSubscriptionFlow({});
+            expect(flow.sent.error.code).to.equal('NO_FLOW_INFO');
+            const download = await requestDownloadSubscription({
+                target: 'JSON',
+            });
+            expect(download.statusCode).to.equal(200);
+            expect(download.headers).not.to.have.property(
+                'subscription-userinfo',
+            );
+        }
+    });
+
+    it('uses inline flow info for an internal file unless noFlow is set', async function () {
+        const sub = state[SUBS_KEY][0];
+        sub.source = 'remote';
+        sub.url = '/api/file/mesl';
+        sub.subUserinfo = 'upload=1; download=2; total=10; expire=1893456000';
+
+        const res = await requestSubscriptionFlow({});
+        expect(res.statusCode).to.equal(200);
+        expect(res.sent.data.usage).to.deep.equal({ upload: 1, download: 2 });
+        expect(res.sent.data.total).to.equal(10);
+        expect(res.sent.data.expires).to.equal(1893456000);
+
+        sub.url += '#noFlow';
+        const disabled = await requestSubscriptionFlow({});
+        expect(disabled.sent.error.code).to.equal('NO_FLOW_INFO');
+    });
+
+    const flowLink = 'https://example.test/usage#noCache';
+    for (const [field, source] of Object.entries({
+        subUserinfo: { url: '/api/file/mesl', subUserinfo: flowLink },
+        flowUrl: {
+            url: `/api/file/mesl#flowUrl=${encodeURIComponent(flowLink)}`,
+        },
+    })) {
+        it(`uses ${field} for internal file subscriptions and downloads`, async function () {
+            state[SUBS_KEY][0] = {
+                name: 'local-vless',
+                source: 'remote',
+                ...source,
+            };
+            state[FILES_KEY] = [
+                { name: 'mesl', source: 'local', content: VLESS_WS },
+            ];
+            state[COLLECTIONS_KEY][0].firstSubFlow = true;
+            const originalHTTP = openApi.HTTP;
+            const requests = [];
+            const usage = 'upload=1; download=2; total=10';
+            openApi.HTTP = () => ({
+                get: async ({ url }) => {
+                    requests.push(url);
+                    return { statusCode: 200, body: usage };
+                },
+            });
+            try {
+                const flow = await requestSubscriptionFlow({});
+                expect(flow.statusCode).to.equal(200);
+                expect(flow.sent.data.total).to.equal(10);
+                expect(requests).to.deep.equal(['https://example.test/usage']);
+
+                for (const request of [
+                    requestDownloadSubscription,
+                    requestDownloadCollection,
+                ]) {
+                    const res = await request({ target: 'JSON' });
+                    expect(res.headers['subscription-userinfo']).to.equal(
+                        usage,
+                    );
+                }
+            } finally {
+                openApi.HTTP = originalHTTP;
+            }
+        });
+    }
+
+    it('returns 500 when the subscription URL disables the flow endpoint', async function () {
+        const sub = state[SUBS_KEY][0];
+        sub.source = 'remote';
+        for (const url of [
+            'https://example.test/sub#noFlow',
+            '/api/file/mesl',
+            'file://sub.yaml',
+        ]) {
+            sub.url = url;
+            const res = await requestSubscriptionFlow({});
+            expect(res.statusCode).to.equal(500);
+            expect(res.sent.error.code).to.equal('NO_FLOW_INFO');
+        }
     });
 
     it('skips validCheck flow requests for direct and internal file noFlow links', async function () {
@@ -579,56 +788,108 @@ describe('download routes', function () {
         );
     });
 
+    it('emits Egern XHTTP and HTTPUpgrade by default', async function () {
+        state[SUBS_KEY][0].content = [
+            VLESS_WS,
+            VLESS_XHTTP,
+            VLESS_HTTP_UPGRADE,
+        ].join('\n');
+        const names = (output) =>
+            output
+                .split('\n')
+                .filter((line) => line.startsWith('  - '))
+                .map((line) => JSON.parse(line.slice(4)).vless.name);
+        const headers = { 'user-agent': 'egern/2.22.0 (iOS 26.1; Build/802)' };
+
+        for (const request of [
+            requestDownloadSubscription,
+            requestDownloadCollection,
+        ]) {
+            const standard = await request({}, headers);
+            expect(names(standard.sent)).to.deep.equal([
+                'VLESS WS',
+                'VLESS XHTTP',
+                'VLESS HTTPUpgrade',
+            ]);
+            expect(standard.sent).to.include('"xhttp":{"path":"/xhttp"');
+            expect(standard.sent).to.include(
+                '"http_upgrade_tls":{"path":"/upgrade"',
+            );
+
+            const manual = await request({ target: 'Egern' });
+            expect(manual.sent).to.equal(standard.sent);
+            const enabled = await request(
+                { includeUnsupportedProxy: 'true' },
+                headers,
+            );
+            expect(enabled.sent).to.equal(standard.sent);
+        }
+    });
+
     it('keeps SurgeMac Mihomo external output unmerged by default', async function () {
+        state[SUBS_KEY][0].content = [
+            VLESS_WS,
+            VLESS_XHTTP,
+            VLESS_HTTP_UPGRADE,
+            VLESS_H2,
+        ].join('\n');
         const output = await downloadSubscription({ target: 'SurgeMac' });
 
+        expect(output).to.include('VLESS WS=vless,');
         expect(output).to.include(
-            'VLESS WS=external,exec="/usr/local/bin/mihomo"',
+            `VLESS XHTTP=vless,192.0.2.1,443,username=${UUID},xhttp=true,xhttp-path=/xhttp,tls=true`,
         );
-        expect(output).to.not.include('VLESS WS=socks5');
+        expect(output).to.include(
+            `VLESS HTTPUpgrade=vless,192.0.2.2,443,username=${UUID},ws=true,ws-http-upgrade=true,ws-path=/upgrade,tls=true`,
+        );
+        expect(output).to.include('VLESS H2=external,exec="/usr/local/bin/mihomo"');
+        expect(output).to.not.include('VLESS H2=socks5');
         expect(output).to.not.include('mihomo merged=external');
     });
 
     it('enables merged Mihomo external output when the query parameter is present', async function () {
+        state[SUBS_KEY][0].content = VLESS_H2;
         const output = await downloadSubscription({
             target: 'SurgeMac',
             mihomoMerge: 'true',
             mihomoMergeName: 'Shared Mihomo',
         });
 
-        expect(output).to.include('VLESS WS=socks5,127.0.0.1,65535');
+        expect(output).to.include('VLESS H2=socks5,127.0.0.1,65535');
         expect(output).to.include(
             'Shared Mihomo=external,exec="/usr/local/bin/mihomo"',
         );
         expect(output).to.not.include(
-            'VLESS WS=external,exec="/usr/local/bin/mihomo"',
+            'VLESS H2=external,exec="/usr/local/bin/mihomo"',
         );
     });
 
     it('treats mihomoMerge=false as enabled because query flags are presence-based', async function () {
+        state[SUBS_KEY][0].content = VLESS_H2;
         const output = await downloadSubscription({
             target: 'SurgeMac',
             mihomoMerge: 'false',
             mihomoMergeName: 'Shared Mihomo',
         });
 
-        expect(output).to.include('VLESS WS=socks5,127.0.0.1,65535');
+        expect(output).to.include('VLESS H2=socks5,127.0.0.1,65535');
         expect(output).to.include(
             'Shared Mihomo=external,exec="/usr/local/bin/mihomo"',
         );
         expect(output).to.not.include(
-            'VLESS WS=external,exec="/usr/local/bin/mihomo"',
+            'VLESS H2=external,exec="/usr/local/bin/mihomo"',
         );
     });
 
     it('keeps merged Mihomo process external when mihomoExternal is enabled', async function () {
+        state[SUBS_KEY][0].content = VLESS_XHTTP;
         const output = await downloadSubscription({
             target: 'SurgeMac',
             mihomoExternal: 'true',
             mihomoMerge: 'true',
         });
 
-        expect(output).to.include('VLESS WS=socks5,127.0.0.1,65535');
+        expect(output).to.include('VLESS XHTTP=socks5,127.0.0.1,65535');
         expect(output).to.include(
             'mihomo merged=external,exec="/usr/local/bin/mihomo",local-port=65534',
         );
@@ -636,13 +897,14 @@ describe('download routes', function () {
     });
 
     it('enables merged Mihomo external output for collection downloads', async function () {
+        state[SUBS_KEY][0].content = VLESS_H2;
         const output = await downloadCollection({
             target: 'SurgeMac',
             mihomoMerge: 'true',
             mihomoMergeName: 'Shared Mihomo',
         });
 
-        expect(output).to.include('VLESS WS=socks5,127.0.0.1,65535');
+        expect(output).to.include('VLESS H2=socks5,127.0.0.1,65535');
         expect(output).to.include(
             'Shared Mihomo=external,exec="/usr/local/bin/mihomo"',
         );

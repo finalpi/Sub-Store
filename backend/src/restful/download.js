@@ -2,6 +2,7 @@ import { getPlatformFromHeaders } from '@/utils/user-agent';
 import { COLLECTIONS_KEY, SUBS_KEY } from '@/constants';
 import { findByName } from '@/utils/database';
 import { getFlowHeaders, normalizeFlowHeader } from '@/utils/flow';
+import { resolveCustomSubUserinfo } from '@/utils/flow-info';
 import $ from '@/core/app';
 import { failed } from '@/restful/response';
 import {
@@ -15,8 +16,12 @@ import {
     applyAgeOutputEncryption,
     resolveShareAgeConfig,
 } from '@/restful/age-output';
-import { findShareToken } from '@/restful/token';
+import {
+    consumeShareTokenForRequest,
+    findShareToken,
+} from '@/restful/token';
 import { maskAgeSecretInUrl } from '@/utils/age';
+import { ENV } from '@/vendor/open-api';
 
 function getMihomoExternalOptions(query) {
     const useMihomoExternal = query.target === 'SurgeMac';
@@ -85,6 +90,22 @@ export default function register($app) {
 async function downloadSubscription(req, res) {
     const { name } = req.params;
     const isShareRoute = req.path?.startsWith('/share/');
+
+    if (
+        ENV().isSubsCheckPro &&
+        isShareRoute &&
+        !consumeShareTokenForRequest(req, 'sub')
+    ) {
+        failed(
+            res,
+            new RequestInvalidError(
+                'INVALID_SHARE_TOKEN',
+                '分享令牌错误、已过期或已用尽',
+            ),
+            404,
+        );
+        return;
+    }
 
     const {
         useMihomoExternal,
@@ -301,6 +322,7 @@ async function downloadSubscription(req, res) {
             }
             const output = await produceArtifact(opt);
             let flowInfo;
+            let forwardSubFlow = !noFlow;
             if (
                 sub.source !== 'local' ||
                 ['localFirst', 'remoteFirst'].includes(sub.mergeSources)
@@ -333,11 +355,8 @@ async function downloadSubscription(req, res) {
                             }
                         }
                     }
-                    if (
-                        !noFlow &&
-                        !$arguments.noFlow &&
-                        /^https?/.test(url)
-                    ) {
+                    if ($arguments.noFlow) forwardSubFlow = false;
+                    if (forwardSubFlow) {
                         // forward flow headers
                         flowInfo = await getFlowHeaders(
                             $arguments?.insecure ? `${url}#insecure` : url,
@@ -374,27 +393,8 @@ async function downloadSubscription(req, res) {
                     );
                 }
             }
-            if (!noFlow && sub.subUserinfo) {
-                let subUserInfo;
-                if (/^https?:\/\//.test(sub.subUserinfo)) {
-                    try {
-                        subUserInfo = await getFlowHeaders(
-                            undefined,
-                            undefined,
-                            undefined,
-                            proxy || sub.proxy,
-                            sub.subUserinfo,
-                        );
-                    } catch (e) {
-                        $.error(
-                            `订阅 ${name} 使用自定义流量链接 ${
-                                sub.subUserinfo
-                            } 获取流量信息时发生错误: ${JSON.stringify(e)}`,
-                        );
-                    }
-                } else {
-                    subUserInfo = sub.subUserinfo;
-                }
+            if (forwardSubFlow && sub.subUserinfo) {
+                const subUserInfo = await resolveCustomSubUserinfo(sub, proxy);
 
                 const headers = normalizeFlowHeader(
                     [subUserInfo, flowInfo].filter((i) => i).join(';'),
@@ -491,6 +491,22 @@ async function downloadSubscription(req, res) {
 
 async function downloadCollection(req, res) {
     const { name } = req.params;
+
+    if (
+        ENV().isSubsCheckPro &&
+        req.path?.startsWith('/share/') &&
+        !consumeShareTokenForRequest(req, 'col')
+    ) {
+        failed(
+            res,
+            new RequestInvalidError(
+                'INVALID_SHARE_TOKEN',
+                '分享令牌错误、已过期或已用尽',
+            ),
+            404,
+        );
+        return;
+    }
 
     const {
         useMihomoExternal,
@@ -624,6 +640,7 @@ async function downloadCollection(req, res) {
                 const subnames = collection.subscriptions;
                 if (subnames.length > 0) {
                     const sub = findByName(allSubs, subnames[0]);
+                    let forwardSubFlow = !sub.noFlow;
                     if (
                         sub.source !== 'local' ||
                         ['localFirst', 'remoteFirst'].includes(sub.mergeSources)
@@ -656,11 +673,8 @@ async function downloadCollection(req, res) {
                                     }
                                 }
                             }
-                            if (
-                                !sub.noFlow &&
-                                !$arguments.noFlow &&
-                                /^https?:/.test(url)
-                            ) {
+                            if ($arguments.noFlow) forwardSubFlow = false;
+                            if (forwardSubFlow) {
                                 subUserInfoOfSub = await getFlowHeaders(
                                     $arguments?.insecure
                                         ? `${url}#insecure`
@@ -682,29 +696,11 @@ async function downloadCollection(req, res) {
                             );
                         }
                     }
-                    if (!sub.noFlow && sub.subUserinfo) {
-                        let subUserInfo;
-                        if (/^https?:\/\//.test(sub.subUserinfo)) {
-                            try {
-                                subUserInfo = await getFlowHeaders(
-                                    undefined,
-                                    undefined,
-                                    undefined,
-                                    proxy || sub.proxy,
-                                    sub.subUserinfo,
-                                );
-                            } catch (e) {
-                                $.error(
-                                    `组合订阅 ${name} 使用自定义流量链接 ${
-                                        sub.subUserinfo
-                                    } 获取流量信息时发生错误: ${JSON.stringify(
-                                        e,
-                                    )}`,
-                                );
-                            }
-                        } else {
-                            subUserInfo = sub.subUserinfo;
-                        }
+                    if (forwardSubFlow && sub.subUserinfo) {
+                        const subUserInfo = await resolveCustomSubUserinfo(
+                            sub,
+                            proxy,
+                        );
                         subUserInfoOfSub = [subUserInfo, subUserInfoOfSub]
                             .filter((i) => i)
                             .join('; ');
@@ -716,28 +712,9 @@ async function downloadCollection(req, res) {
                 );
             }
 
-            let subUserInfoOfCol;
-            if (!noFlow) {
-                if (/^https?:\/\//.test(collection.subUserinfo)) {
-                    try {
-                        subUserInfoOfCol = await getFlowHeaders(
-                            undefined,
-                            undefined,
-                            undefined,
-                            proxy || collection.proxy,
-                            collection.subUserinfo,
-                        );
-                    } catch (e) {
-                        $.error(
-                            `组合订阅 ${name} 使用自定义流量链接 ${
-                                collection.subUserinfo
-                            } 获取流量信息时发生错误: ${JSON.stringify(e)}`,
-                        );
-                    }
-                } else {
-                    subUserInfoOfCol = collection.subUserinfo;
-                }
-            }
+            const subUserInfoOfCol = noFlow
+                ? undefined
+                : await resolveCustomSubUserinfo(collection, proxy);
             const subUserInfo = [subUserInfoOfCol, subUserInfoOfSub]
                 .filter((i) => i)
                 .join('; ');

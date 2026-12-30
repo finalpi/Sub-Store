@@ -9,7 +9,7 @@ import {
     isPlainObject,
 } from '@/utils';
 import getSurgeParser from './peggy/surge';
-import getLoonParser from './peggy/loon';
+import getLoonParser, { setLoonInterfaceOption } from './peggy/loon';
 import getQXParser from './peggy/qx';
 import getTrojanURIParser from './peggy/trojan-uri';
 import $ from '@/core/app';
@@ -22,29 +22,22 @@ import {
     normalizeXhttpIntegerValue,
     normalizeXhttpNonNegativeRange,
     normalizeXhttpPositiveRange,
+    normalizeXhttpReceiveWindow,
     normalizeXhttpStrictPositiveRangeString,
     normalizeXhttpStrictPositiveRangeValue,
 } from '../xhttp-utils';
-import { extractPathQueryParam, getPathQueryParam } from '../transport-path';
+import {
+    extractPathQueryParam,
+    getPathQueryParam,
+    splitQueryPart,
+} from '../transport-path';
 import {
     buildMihomoEchOptsFromXrayFields,
     isSupportedXrayEchConfigList,
     isSupportedXrayEchForceQuery,
 } from '../ech-utils';
 import { normalizeVmessSecurity } from '../vmess-security';
-
-function surge_port_hopping(raw) {
-    const [parts, port_hopping] =
-        raw.match(
-            /,\s*?port-hopping\s*?=\s*?["']?\s*?((\d+(-\d+)?)([,;]\d+(-\d+)?)*)\s*?["']?\s*?/,
-        ) || [];
-    return {
-        port_hopping: port_hopping
-            ? port_hopping.replace(/;/g, ',')
-            : undefined,
-        line: parts ? raw.replace(parts, '') : raw,
-    };
-}
+import { SNELL_V6_MODES } from '../snell';
 
 function splitURIFragment(raw) {
     const [__, content, fragment] = /^(.*?)(?:#(.*?))?$/.exec(raw);
@@ -192,10 +185,49 @@ function URI_PROXY() {
                 password != null ? decodeURIComponent(password) : undefined,
         };
 
+        if (tls && query) {
+            const fingerprint =
+                getPathQueryParam(query, 'fp') ||
+                getPathQueryParam(query, 'client-fingerprint');
+            if (fingerprint) proxy['client-fingerprint'] = fingerprint;
+        }
+
         return proxy;
     };
     return { name, test, parse };
 }
+function URI_Naive() {
+    const name = 'URI NaiveProxy Parser';
+    const test = (line) => /^naive\+(https|quic):\/\//i.test(line);
+    const parse = (line) => {
+        const { content, fragment } = splitURIFragment(line);
+        const match =
+            /^naive\+(https|quic):\/\/(?:([^:@/?]*):([^@/?]*)@)?(\[[^\]]+\]|[^:/?@\s]+)(?::(\d+))?\/?(\?.*)?$/i.exec(
+                content,
+            );
+        if (!match) throw new Error('Invalid NaiveProxy URI');
+        const [, protocol, username, password, server, port = '443', query] =
+            match;
+        if (Number(port) < 1 || Number(port) > 65535)
+            throw new Error('Invalid NaiveProxy port');
+        const proxy = {
+            type: 'naive',
+            name: fragment || `naive ${server}:${port}`,
+            server,
+            port: Number(port),
+            protocol: protocol.toLowerCase(),
+        };
+        if (username != null) {
+            proxy.username = decodeURIComponent(username);
+            proxy.password = decodeURIComponent(password);
+        }
+        const headers = getPathQueryParam(query, 'extra-headers');
+        if (headers) proxy['extra-headers'] = headers;
+        return proxy;
+    };
+    return { name, test, parse };
+}
+
 function URI_SOCKS() {
     const name = 'URI SOCKS Parser';
     const test = (line) => {
@@ -392,16 +424,23 @@ function URI_SS() {
                 if (params.mode) {
                     proxy._mode = params.mode;
                 }
-                if (params.extra) {
-                    proxy._extra = params.extra;
-                }
                 if (Object.keys(opts).length > 0) {
                     _.set(proxy, params.security + '-opts', opts);
                 }
             }
+            if (
+                params.extra &&
+                (proxy.network === 'xhttp' || params.security === 'reality')
+            ) {
+                proxy._extra = params.extra;
+            }
         }
 
-        proxy.udp = !!params['udp'];
+        proxy.udp = ![false, 0, '0', 'false', 'off'].includes(
+            typeof params['udp'] === 'string'
+                ? params['udp'].toLowerCase()
+                : params['udp'],
+        );
 
         const serverAndPort = serverAndPortArray[1];
         const portIdx = serverAndPort.lastIndexOf(':');
@@ -620,6 +659,9 @@ function URI_VMess() {
         return /^vmess:\/\//.test(line);
     };
     const parse = (line) => {
+        if (/^vmess:\/\/[^/?#]+@/.test(line)) {
+            return URI_VLESS().parse(line, 'vmess');
+        }
         let { content: lineWithoutFragment, fragment: fragmentName } =
             splitURIFragment(line.split('vmess://')[1]);
         let content = Base64.decode(lineWithoutFragment.replace(/\?.*?$/, ''));
@@ -890,7 +932,8 @@ function URI_VMess() {
                 }
             }
 
-            proxy['client-fingerprint'] = params.fp;
+            proxy['client-fingerprint'] =
+                params.fp ?? params['client-fingerprint'];
             proxy.alpn = params.alpn ? params.alpn.split(',') : undefined;
             // 然而 wiki 和 app 实测中都没有字段表示这个
             // proxy['skip-cert-verify'] = /(TRUE)|1/i.test(params.allowInsecure);
@@ -909,7 +952,7 @@ function URI_VLESS() {
     const test = (line) => {
         return /^vless:\/\//.test(line);
     };
-    const parse = (line) => {
+    const parse = (line, protocol = 'vless') => {
         const mapXmuxToReuseSettings = (xmux) => {
             if (!isPlainObject(xmux)) {
                 return undefined;
@@ -1179,6 +1222,15 @@ function URI_VLESS() {
                         break;
                     case 'scMinPostsIntervalMs':
                         if (normalizeXhttpPositiveRange(value) == null) {
+                            setUnsupportedXhttpField(
+                                unsupportedExtra,
+                                key,
+                                value,
+                            );
+                        }
+                        break;
+                    case 'maxReceiveBufferPerStream':
+                        if (normalizeXhttpReceiveWindow(value) == null) {
                             setUnsupportedXhttpField(
                                 unsupportedExtra,
                                 key,
@@ -1674,6 +1726,13 @@ function URI_VLESS() {
                 target['sc-min-posts-interval-ms'] = scMinPostsIntervalMs;
             }
 
+            const receiveWindow = normalizeXhttpReceiveWindow(
+                extra.maxReceiveBufferPerStream,
+            );
+            if (receiveWindow != null) {
+                target['max-receive-buffer-per-stream'] = receiveWindow;
+            }
+
             const reuseSettings = mapXmuxToReuseSettings(extra.xmux);
             if (reuseSettings) {
                 target['reuse-settings'] = reuseSettings;
@@ -1809,19 +1868,18 @@ function URI_VLESS() {
                 : undefined;
         };
 
-        line = line.split('vless://')[1];
-        let isShadowrocket;
+        line = line.split(`${protocol}://`)[1];
         let parsed = /^(.*?)@(.*?):(\d+)\/?(\?(.*?))?(?:#(.*?))?$/.exec(line);
-        if (!parsed) {
+        const hasBase64Address = !parsed;
+        if (hasBase64Address) {
             // eslint-disable-next-line no-unused-vars
             let [_, base64, other] = /^(.*?)(\?.*?$)/.exec(line);
             line = `${Base64.decode(base64)}${other}`;
             parsed = /^(.*?)@(.*?):(\d+)\/?(\?(.*?))?(?:#(.*?))?$/.exec(line);
-            isShadowrocket = true;
         }
         // eslint-disable-next-line no-unused-vars
         let [__, uuid, server, port, ___, addons = '', name] = parsed;
-        if (isShadowrocket) {
+        if (hasBase64Address) {
             uuid = uuid.replace(/^.*?:/g, '');
         }
 
@@ -1832,7 +1890,7 @@ function URI_VLESS() {
         }
 
         const proxy = {
-            type: 'vless',
+            type: protocol,
             name,
             server,
             port,
@@ -1842,10 +1900,8 @@ function URI_VLESS() {
         const params = {};
         for (const addon of addons.split('&')) {
             if (addon) {
-                const [key, valueRaw] = addon.split('=');
-                let value = valueRaw;
-                value = decodeURIComponent(valueRaw);
-                params[key] = value;
+                const [key, ...value] = addon.split('=');
+                params[key] = decodeURIComponent(value.join('='));
             }
         }
 
@@ -1853,19 +1909,22 @@ function URI_VLESS() {
             name ??
             params.remarks ??
             params.remark ??
-            `VLESS ${server}:${port}`;
+            `${protocol === 'vmess' ? 'VMess' : 'VLESS'} ${server}:${port}`;
 
+        const legacyTLS = /TRUE|1/i.test(params.tls);
         proxy.tls = params.security && params.security !== 'none';
-        if (params.pbk) {
-            params.security = 'reality';
-        }
-        if (isShadowrocket && /TRUE|1/i.test(params.tls)) {
+        if (legacyTLS && (hasBase64Address || params.security == null)) {
             proxy.tls = true;
-            params.security = params.security ?? 'reality';
+        }
+        if (
+            params.pbk ||
+            (hasBase64Address && legacyTLS && params.security == null)
+        ) {
+            params.security = 'reality';
         }
         proxy.sni = params.sni || params.peer;
         proxy.flow = params.flow;
-        if (!proxy.flow && isShadowrocket && params.xtls) {
+        if (!proxy.flow && params.xtls) {
             // "none" is undefined
             const flow = [undefined, 'xtls-rprx-direct', 'xtls-rprx-vision'][
                 params.xtls
@@ -1874,9 +1933,14 @@ function URI_VLESS() {
                 proxy.flow = flow;
             }
         }
-        proxy['client-fingerprint'] = params.fp;
+        proxy['client-fingerprint'] =
+            params.fp ?? params['client-fingerprint'] ?? params.fingerprint;
         proxy.alpn = params.alpn ? params.alpn.split(',') : undefined;
-        proxy['skip-cert-verify'] = /(TRUE)|1/i.test(params.allowInsecure);
+        proxy['skip-cert-verify'] =
+            /(TRUE)|1/i.test(params.allowInsecure) ||
+            (protocol === 'vless' &&
+                params.allowInsecure == null &&
+                params.insecure === '1');
         proxy._echConfigList = getIfPresent(params.ech);
         const echOpts = buildMihomoEchOptsFromXrayFields({
             echConfigList: params.ech,
@@ -1908,6 +1972,10 @@ function URI_VLESS() {
             const opts = {};
             if (params.pbk) {
                 opts['public-key'] = params.pbk;
+                const mlkem = params['support-x25519mlkem768'];
+                if (['1', 't', 'T', 'true', 'TRUE', 'True'].includes(mlkem)) {
+                    opts['support-x25519mlkem768'] = true;
+                }
             }
             if (params.sid) {
                 opts['short-id'] = params.sid;
@@ -1930,14 +1998,17 @@ function URI_VLESS() {
             proxy.network = 'ws';
             httpupgrade = true;
         }
-        if (!params.type && isShadowrocket && params.obfs) {
-            proxy.network = params.obfs;
+        const legacyObfs = !params.type && params.obfs;
+        if (legacyObfs) {
+            proxy.network = legacyObfs;
             if (['none'].includes(proxy.network)) {
                 proxy.network = 'tcp';
             }
         }
         if (['websocket'].includes(proxy.network)) {
             proxy.network = 'ws';
+        } else if (protocol === 'vless' && proxy.network === 'splithttp') {
+            proxy.network = 'xhttp';
         }
 
         if (proxy.network && !['tcp', 'none'].includes(proxy.network)) {
@@ -1974,11 +2045,8 @@ function URI_VLESS() {
             }
             if (params.serviceName) {
                 opts[`${proxy.network}-service-name`] = params.serviceName;
-                if (['grpc'].includes(proxy.network) && params.authority) {
-                    opts['_grpc-authority'] = params.authority;
-                }
-            } else if (isShadowrocket && params.path) {
-                if (!['ws', 'http', 'h2'].includes(proxy.network)) {
+            } else if ((hasBase64Address || legacyObfs) && params.path) {
+                if (!['ws', 'http', 'h2', 'xhttp'].includes(proxy.network)) {
                     opts[`${proxy.network}-service-name`] = params.path;
                     delete params.path;
                 }
@@ -2000,6 +2068,9 @@ function URI_VLESS() {
             // https://github.com/XTLS/Xray-core/issues/91
             if (['grpc'].includes(proxy.network)) {
                 opts['_grpc-type'] = params.mode || 'gun';
+                if (params.authority) {
+                    opts['_grpc-authority'] = params.authority;
+                }
             }
             if (httpupgrade) {
                 opts['v2ray-http-upgrade'] = true;
@@ -2084,11 +2155,25 @@ function URI_VLESS() {
                 proxy._mode = params.mode;
             }
         }
-        if (params.encryption) {
+        if (protocol === 'vmess') {
+            proxy.cipher = normalizeVmessSecurity(params.encryption);
+            proxy.alterId = 0;
+            delete proxy.flow;
+        } else if (params.encryption) {
             proxy.encryption = params.encryption;
         }
         if (params.pqv) {
             proxy._pqv = params.pqv;
+        }
+        if (params.fm) {
+            try {
+                const finalmask = JSON.parse(params.fm);
+                proxy._finalmask = isPlainObject(finalmask)
+                    ? finalmask
+                    : params.fm;
+            } catch (e) {
+                proxy._finalmask = params.fm;
+            }
         }
 
         return proxy;
@@ -2107,7 +2192,6 @@ function URI_AnyTLS() {
         // eslint-disable-next-line no-unused-vars
         let [__, password, server, port, addons = '', name] =
             /^(.*?)@(.*?)(?::(\d+))?\/?(?:\?(.*?))?(?:#(.*?))?$/.exec(line);
-        password = decodeURIComponent(password);
         port = parseInt(`${port}`, 10);
         if (isNaN(port)) {
             port = 443;
@@ -2149,6 +2233,75 @@ function URI_AnyTLS() {
             delete proxy.security;
         }
         return proxy;
+    };
+    return { name, test, parse };
+}
+function URI_Mieru() {
+    const name = 'URI Mieru Parser';
+    const test = (line) => /^mierus:\/\//i.test(line);
+    const parse = (line) => {
+        const { content, fragment } = splitURIFragment(line);
+        const match =
+            /^mierus:\/\/([^:@/?]+):([^@/?]+)@(\[[^\]]+\]|[^:/?@\s]+)\/?\?(.+)$/i.exec(
+                content,
+            );
+        if (!match) throw new Error('Invalid Mieru URI');
+        const [, username, password, server, query] = match;
+
+        const params = new Map();
+        for (const part of query.split('&')) {
+            const { key, value } = splitQueryPart(part);
+            if (!params.has(key)) params.set(key, []);
+            params.get(key).push(value);
+        }
+        const ports = params.get('port') || [];
+        const protocols =
+            params.get('protocol') ?? params.get('transport') ?? [];
+        if (ports.length === 0 || ports.length !== protocols.length) {
+            throw new Error('Mieru URI requires matching ports and protocols');
+        }
+
+        const baseName = fragment || params.get('profile')?.[0] || server;
+        const proxy = {
+            type: 'mieru',
+            server,
+            username: decodeURIComponent(username),
+            password: decodeURIComponent(password),
+        };
+        // shortcut: 只映射 mihomo 支持的字段，需要保留完整 Mieru profile 时再透传 MTU。
+        for (const key of [
+            'multiplexing',
+            'handshake-mode',
+            'traffic-pattern',
+        ]) {
+            const value = params.get(key)?.[0];
+            if (value) proxy[key] = value;
+        }
+
+        return ports.map((port, index) => {
+            const transport = protocols[index].toUpperCase();
+            const [, first, last = first] =
+                /^(\d+)(?:-(\d+))?$/.exec(port) || [];
+            const start = Number(first);
+            const end = Number(last);
+            if (
+                !(1 <= start && start <= end && end <= 65535) ||
+                (transport !== 'TCP' && transport !== 'UDP')
+            ) {
+                throw new Error('Invalid Mieru port binding');
+            }
+            const binding = {
+                ...proxy,
+                name:
+                    ports.length === 1
+                        ? baseName
+                        : `${baseName}:${port}/${transport}`,
+                transport,
+            };
+            if (port.includes('-')) binding['port-range'] = port;
+            else binding.port = start;
+            return binding;
+        });
     };
     return { name, test, parse };
 }
@@ -2476,6 +2629,8 @@ function URI_WireGuard() {
                     proxy['public-key'] = value;
                 } else if (/privatekey/i.test(key)) {
                     proxy['private-key'] = value;
+                } else if (/^presharedkey$/i.test(key)) {
+                    proxy['preshared-key'] = value;
                 } else if (['udp'].includes(key)) {
                     proxy[key] = /(TRUE)|1/i.test(value);
                 } else if (![...Object.keys(proxy), 'flag'].includes(key)) {
@@ -2497,12 +2652,16 @@ function URI_Trojan() {
     };
 
     const parse = (line) => {
-        const matched = /^(trojan:\/\/.*?@.*?)(:(\d+))?\/?(\?.*?)?$/.exec(line);
+        // Split off the name first: with a "#name" but no query string, the port
+        // check below would not see the port and would append ":443" to the name.
+        let [newLine, name] = line.split(/#(.+)/, 2);
+        const matched = /^(trojan:\/\/.*?@.*?)(:(\d+))?\/?(\?.*?)?$/.exec(
+            newLine,
+        );
         const port = matched?.[2];
         if (!port) {
-            line = line.replace(matched[1], `${matched[1]}:443`);
+            newLine = newLine.replace(matched[1], `${matched[1]}:443`);
         }
-        let [newLine, name] = line.split(/#(.+)/, 2);
         const parser = getTrojanURIParser();
         const proxy = parser.parse(newLine);
         if (isNotBlank(name)) {
@@ -2542,12 +2701,15 @@ function Clash_All() {
                 'gost-relay',
                 'openvpn',
                 'tailscale',
+                'easytier',
+                'tsubasa',
                 'trusttunnel',
                 'h2-connect',
                 'naive',
                 'anytls',
                 'mieru',
                 'masque',
+                'masque-surge',
                 'sudoku',
                 'juicity',
                 'ss',
@@ -2594,6 +2756,17 @@ function Clash_All() {
         }
         if (proxy.type === 'vmess') {
             proxy.cipher = normalizeVmessSecurity(proxy.cipher);
+        }
+        // mihomo 只有 VLESS 有 XHTTP, Clash 订阅里的 VMess XHTTP (如 Egern 的写法)
+        // 按同样的规则读: 下行继承节点本身, 明文缺省走 h2c (Xray 写法明文是 HTTP/1.1)
+        if (
+            ['vless', 'vmess'].includes(proxy.type) &&
+            proxy.network === 'xhttp'
+        ) {
+            proxy._mihomo_xhttp = true;
+            if (isPlainObject(proxy['xhttp-opts']?.['download-settings'])) {
+                proxy._mihomo_xhttp_download = true;
+            }
         }
 
         return proxy;
@@ -2655,6 +2828,20 @@ function QX_AnyTLS() {
     return { name, test, parse };
 }
 
+function QX_Mieru() {
+    const name = 'QX Mieru Parser';
+    const test = (line) => /^mieru\s*=/.test(line);
+    const parse = (line) => getQXParser().parse(line);
+    return { name, test, parse };
+}
+
+function QX_Hysteria2() {
+    const name = 'QX Hysteria2 Parser';
+    const test = (line) => /^hysteria2\s*=/.test(line);
+    const parse = (line) => getQXParser().parse(line);
+    return { name, test, parse };
+}
+
 function QX_Trojan() {
     const name = 'QX Trojan Parser';
     const test = (line) => {
@@ -2706,15 +2893,11 @@ function Loon_SSR() {
     return { name, test, parse };
 }
 
+const LOON_VMESS = /^[^=,]*=\s*vmess\s*,[^,]*,[^,]*,[^,]*,\s*"/i;
+
 function Loon_VMess() {
     const name = 'Loon VMess Parser';
-    const test = (line) => {
-        // distinguish between surge vmess
-        return (
-            /^.*=\s*vmess/i.test(line.split(',')[0]) &&
-            line.indexOf('username') === -1
-        );
-    };
+    const test = (line) => LOON_VMESS.test(line);
     const parse = (line) => getLoonParser().parse(line);
     return { name, test, parse };
 }
@@ -2775,6 +2958,20 @@ function Loon_Socks5() {
     return { name, test, parse };
 }
 
+function Loon_Tailscale() {
+    const name = 'Loon Tailscale Parser';
+    const test = (line) => /^[^=,]*=\s*tailscale\s*(?:,|$)/i.test(line);
+    const parse = (line) => getLoonParser().parse(line);
+    return { name, test, parse };
+}
+
+function Loon_Mieru() {
+    const name = 'Loon Mieru Parser';
+    const test = (line) => /^[^=,]*=\s*mieru\s*,/i.test(line);
+    const parse = (line) => getLoonParser().parse(line);
+    return { name, test, parse };
+}
+
 function Loon_WireGuard() {
     const name = 'Loon WireGuard Parser';
     const test = (line) => {
@@ -2812,6 +3009,9 @@ function Loon_WireGuard() {
         }
 
         let dns;
+        const serverDns = line.match(
+            /(?:^|,)\s*server-dns\s*=\s*(?:"([^"]*)"|([^"]*?))(?=\s*(?:,\s*[\w-]+\s*=|$))/i,
+        );
         let dnsv4 = line.match(/(,|^)\s*?dns\s*?=\s*?"?(.+?)"?\s*?(,|$)/i)?.[2];
         let dnsv6 = line.match(
             /(,|^)\s*?dnsv6\s*?=\s*?"?(.+?)"?\s*?(,|$)/i,
@@ -2859,6 +3059,10 @@ function Loon_WireGuard() {
             'allowed-ips': allowedIps,
             'preshared-key': preSharedKey,
             dns,
+            'server-dns': (serverDns?.[1] ?? serverDns?.[2])
+                ?.split(',')
+                .map((item) => item.trim())
+                .filter(Boolean),
             udp: true,
             peers: [
                 {
@@ -2874,7 +3078,17 @@ function Loon_WireGuard() {
             ],
         };
 
-        proxy;
+        // Only read top-level options, skipping peers and commas in quoted values.
+        const fields = line.replace(peers, '').match(/(?:[^",]+|"[^"]*")+/g);
+        for (const field of fields) {
+            const option = field.match(
+                /^\s*(interface|allow-other-interface)\s*=\s*(.*)$/i,
+            );
+            if (!option) continue;
+            const [, key, raw] = option;
+            const value = raw.trim().replace(/^"(.*)"$/, '$1');
+            setLoonInterfaceOption(proxy, key.toLowerCase(), value);
+        }
         if (Array.isArray(proxy.dns) && proxy.dns.length > 0) {
             proxy['remote-dns-resolve'] = true;
         }
@@ -2885,9 +3099,7 @@ function Loon_WireGuard() {
 
 function Surge_Direct() {
     const name = 'Surge Direct Parser';
-    const test = (line) => {
-        return /^.*=\s*direct/.test(line.split(',')[0]);
-    };
+    const test = (line) => /^[^=,]*=\s*direct\s*$/i.test(line.split(',')[0]);
     const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
@@ -2912,12 +3124,7 @@ function Surge_Masque() {
     const test = (line) => {
         return /^.*=\s*masque/.test(line.split(',')[0]);
     };
-    const parse = (raw) => {
-        const { port_hopping, line } = surge_port_hopping(raw);
-        const proxy = getSurgeParser().parse(line);
-        proxy.ports = port_hopping;
-        return proxy;
-    };
+    const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
 function Surge_H2Connect() {
@@ -2950,9 +3157,19 @@ function Surge_VMess() {
     const test = (line) => {
         return (
             /^.*=\s*vmess/.test(line.split(',')[0]) &&
-            line.indexOf('username') !== -1
+            line.indexOf('username') !== -1 &&
+            !LOON_VMESS.test(line)
         );
     };
+    const parse = (line) => getSurgeParser().parse(line);
+    return { name, test, parse };
+}
+
+function Surge_VLESS() {
+    const name = 'Surge VLESS Parser';
+    const test = (line) =>
+        /^.*=\s*vless\s*$/.test(line.split(',')[0]) &&
+        /,\s*username\s*=/.test(line);
     const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
@@ -2960,14 +3177,17 @@ function Surge_VMess() {
 function Surge_Trojan() {
     const name = 'Surge Trojan Parser';
     const test = (line) => {
-        return /^.*=\s*trojan/.test(line.split(',')[0]);
+        return (
+            /^.*=\s*trojan/.test(line.split(',')[0]) &&
+            !/^[^=,]*=\s*trojan\s*,[^,]*,[^,]*,\s*"/.test(line)
+        );
     };
     const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
 
 const LOON_ONLY_OPTIONS =
-    /(^|,)\s*(fast-open|over-tls|tls-name|ip-mode|tls-cert-sha256|tls-pubkey-sha256)\s*=/i;
+    /(^|,)\s*(fast-open|over-tls|tls-name|ip-mode|tls-cert-sha256|tls-pubkey-sha256|server-dns)\s*=/i;
 
 function Surge_Http() {
     const name = 'Surge HTTP Parser';
@@ -2999,79 +3219,35 @@ function Surge_External() {
         return /^.*=\s*external/.test(line.split(',')[0]);
     };
     const parse = (line) => {
-        let parsed = /^\s*(.*?)\s*?=\s*?external\s*?,\s*(.*?)\s*$/.exec(line);
-
-        // eslint-disable-next-line no-unused-vars
-        let [_, name, other] = parsed;
-        line = other;
-
-        // exec = "/usr/bin/ssh" 或 exec = /usr/bin/ssh
-        let exec = /(,|^)\s*?exec\s*?=\s*"(.*?)"\s*?(,|$)/.exec(line)?.[2];
-        if (!exec) {
-            exec = /(,|^)\s*?exec\s*?=\s*(.*?)\s*?(,|$)/.exec(line)?.[2];
-        }
-
-        // local-port = "1080" 或 local-port = 1080
-        let localPort = /(,|^)\s*?local-port\s*?=\s*"(.*?)"\s*?(,|$)/.exec(
-            line,
-        )?.[2];
-        if (!localPort) {
-            localPort = /(,|^)\s*?local-port\s*?=\s*(.*?)\s*?(,|$)/.exec(
-                line,
-            )?.[2];
-        }
-        // args = "-m", args = "rc4-md5"
-        // args = -m, args = rc4-md5
-        const argsRegex = /(,|^)\s*?args\s*?=\s*("(.*?)"|(.*?))(?=\s*?(,|$))/g;
-        let argsMatch;
-        const args = [];
-        while ((argsMatch = argsRegex.exec(line)) !== null) {
-            if (argsMatch[3] != null) {
-                args.push(argsMatch[3]);
-            } else if (argsMatch[4] != null) {
-                args.push(argsMatch[4]);
-            }
-        }
-        // addresses = "[ipv6]",,addresses = "ipv6", addresses = "ipv4"
-        // addresses = [ipv6], addresses = ipv6, addresses = ipv4
-        const addressesRegex =
-            /(,|^)\s*?addresses\s*?=\s*("(.*?)"|(.*?))(?=\s*?(,|$))/g;
-        let addressesMatch;
-        const addresses = [];
-        while ((addressesMatch = addressesRegex.exec(line)) !== null) {
-            let ip;
-            if (addressesMatch[3] != null) {
-                ip = addressesMatch[3];
-            } else if (addressesMatch[4] != null) {
-                ip = addressesMatch[4];
-            }
-            if (ip != null) {
-                ip = `${ip}`.trim().replace(/^\[/, '').replace(/\]$/, '');
-            }
-            if (isIP(ip)) {
-                addresses.push(ip);
-            }
-        }
-
-        const proxy = {
-            type: 'external',
-            name,
-            exec,
-            'local-port': localPort,
-            args,
-            addresses,
-        };
+        const proxy = getSurgeParser().parse(line);
+        proxy.addresses = proxy.addresses
+            .map((ip) => ip.trim().replace(/^\[/, '').replace(/\]$/, ''))
+            .filter(isIP);
         return proxy;
     };
     return { name, test, parse };
 }
 
-function Surge_Snell() {
-    const name = 'Surge Snell Parser';
-    const test = (line) => {
-        return /^.*=\s*snell/.test(line.split(',')[0]);
+function Snell() {
+    const name = 'Snell Parser';
+    const test = (line) => /^[^=,]*=\s*(?:snell|opensnell)\s*,/i.test(line);
+    const parse = (line) => {
+        const fields = line.match(/(?:[^",]+|"(?:\\.|[^"\\])*")+/g).slice(3);
+        const loonOption =
+            /^(?:(?:udp|obfs-name|ip-mode|server-dns)\s*=|block-quic\s*=\s*(?:true|false)$)/;
+        const isLoon =
+            fields[0]?.trim().startsWith('"') ||
+            fields.some((field) => loonOption.test(field.trim()));
+        const proxy = (isLoon ? getLoonParser() : getSurgeParser()).parse(line);
+        if (proxy.mode && !SNELL_V6_MODES.includes(proxy.mode)) {
+            if (proxy.version === 6) {
+                $.error(`Unsupported Snell v6 mode for proxy ${proxy.name}`);
+                return [];
+            }
+            delete proxy.mode;
+        }
+        return proxy;
     };
-    const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
 
@@ -3080,12 +3256,7 @@ function Surge_Tuic() {
     const test = (line) => {
         return /^.*=\s*tuic(-v5)?/.test(line.split(',')[0]);
     };
-    const parse = (raw) => {
-        const { port_hopping, line } = surge_port_hopping(raw);
-        const proxy = getSurgeParser().parse(line);
-        proxy['ports'] = port_hopping;
-        return proxy;
-    };
+    const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
 function Surge_WireGuard() {
@@ -3100,14 +3271,12 @@ function Surge_WireGuard() {
 function Surge_Hysteria2() {
     const name = 'Surge Hysteria2 Parser';
     const test = (line) => {
-        return /^.*=\s*hysteria2/.test(line.split(',')[0]);
+        return (
+            /^.*=\s*hysteria2/.test(line.split(',')[0]) &&
+            !/^[^=,]*=\s*hysteria2\s*,[^,]*,[^,]*,\s*"/.test(line)
+        );
     };
-    const parse = (raw) => {
-        const { port_hopping, line } = surge_port_hopping(raw);
-        const proxy = getSurgeParser().parse(line);
-        proxy['ports'] = port_hopping;
-        return proxy;
-    };
+    const parse = (line) => getSurgeParser().parse(line);
     return { name, test, parse };
 }
 
@@ -3117,6 +3286,7 @@ function isIP(ip) {
 
 export default [
     URI_PROXY(),
+    URI_Naive(),
     URI_SOCKS(),
     URI_SS(),
     URI_SSR(),
@@ -3128,6 +3298,7 @@ export default [
     URI_Hysteria2(),
     URI_Trojan(),
     URI_AnyTLS(),
+    URI_Mieru(),
     Clash_All(),
     Surge_Direct(),
     Surge_AnyTLS(),
@@ -3137,9 +3308,10 @@ export default [
     Surge_SSH(),
     Surge_SS(),
     Surge_VMess(),
+    Surge_VLESS(),
     Surge_Trojan(),
     Surge_Http(),
-    Surge_Snell(),
+    Snell(),
     Surge_Tuic(),
     Surge_WireGuard(),
     Surge_Hysteria2(),
@@ -3155,11 +3327,15 @@ export default [
     Loon_Http(),
     Loon_Socks5(),
     Loon_WireGuard(),
+    Loon_Tailscale(),
+    Loon_Mieru(),
     QX_SS(),
     QX_SSR(),
     QX_VMess(),
     QX_VLESS(),
     QX_AnyTLS(),
+    QX_Mieru(),
+    QX_Hysteria2(),
     QX_Trojan(),
     QX_Http(),
     QX_Socks5(),

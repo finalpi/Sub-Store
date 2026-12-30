@@ -95,16 +95,28 @@ describe('Proxy structured producers', function () {
     });
 
     it('normalizes Loon tls-profile before emitting Mihomo client fingerprints', function () {
-        const [proxy] = ProxyUtils.parse(
-            `Loon IOS26=vmess,loon-ios26.example.com,443,auto,"${UUID}",over-tls=true,tls-profile=ios26,alterId=0`,
-        );
-        const output = loadProducedYaml('Mihomo', proxy);
+        for (const [profile, fingerprint] of [
+            ['safari-ios18', 'ios'],
+            ['safari-ios-26', 'ios'],
+            ['chrome147', 'chrome'],
+        ]) {
+            const [proxy] = ProxyUtils.parse(
+                `Loon ${profile}=vmess,loon-${profile}.example.com,443,auto,"${UUID}",over-tls=true,tls-profile=${profile},alterId=0`,
+            );
+            const output = loadProducedYaml('Mihomo', proxy);
+            const internal = produceInternal('Mihomo', proxy);
 
-        expect(proxy._loon_tls_profile).to.equal('ios26');
-        expect(proxy['client-fingerprint']).to.equal('ios');
-        expect(output.proxies[0]['client-fingerprint']).to.equal('ios');
-        expect(output.proxies[0]['client-fingerprint']).to.not.equal('ios26');
-        expect(output.proxies[0]).to.not.have.property('_loon_tls_profile');
+            expect(proxy._loon_tls_profile).to.equal(profile);
+            expect(proxy['client-fingerprint']).to.equal(fingerprint);
+            expect(output.proxies[0]['client-fingerprint']).to.equal(
+                fingerprint,
+            );
+            expect(output.proxies[0]).to.not.have.property('_loon_tls_profile');
+            expect(internal[0]._loon_tls_profile).to.equal(profile);
+            expect(produceExternal('Loon', internal)).to.include(
+                `tls-profile=${profile}`,
+            );
+        }
     });
 
     it('defaults omitted UDP to true while preserving explicit disablement', function () {
@@ -315,17 +327,18 @@ describe('Proxy structured producers', function () {
         }
     });
 
-    it('keeps Mihomo and Stash Snell versions 1 through 5', function () {
-        const proxies = [1, 2, 3, 4, 5, 6].map((version) => ({
+    it('keeps Snell versions 1 through 6 for Mihomo and Stash', function () {
+        const proxies = [1, 2, 3, 4, 5, 6, 7].map((version) => ({
             type: 'snell',
             name: `Snell ${version}`,
             server: 'snell.example.com',
             port: 44046,
-            psk: 'secret',
+            psk: 'snell-test-psk',
             version,
             udp: true,
         }));
 
+        const expectedVersions = [1, 2, 3, 4, 5, 6];
         for (const platform of ['Mihomo', 'Stash']) {
             const internal = produceInternal(
                 platform,
@@ -339,11 +352,11 @@ describe('Proxy structured producers', function () {
             expect(
                 internal.map((proxy) => proxy.version),
                 platform,
-            ).to.deep.equal([1, 2, 3, 4, 5]);
+            ).to.deep.equal(expectedVersions);
             expect(
                 external.proxies.map((proxy) => proxy.version),
                 platform,
-            ).to.deep.equal([1, 2, 3, 4, 5]);
+            ).to.deep.equal(expectedVersions);
             expect(
                 internal.find((proxy) => proxy.version === 1),
                 platform,
@@ -352,15 +365,134 @@ describe('Proxy structured producers', function () {
                 internal.find((proxy) => proxy.version === 2),
                 platform,
             ).to.not.have.property('udp');
-            expect(internal.find((proxy) => proxy.version === 4).udp).to.equal(
-                true,
-                platform,
-            );
-            expect(internal.find((proxy) => proxy.version === 5).udp).to.equal(
-                true,
-                platform,
-            );
+            for (const version of expectedVersions.filter((v) => v >= 3)) {
+                expect(
+                    internal.find((proxy) => proxy.version === version).udp,
+                    platform,
+                ).to.equal(true);
+            }
         }
+    });
+
+    it('round-trips Mihomo Snell v6 modes and obfs options', function () {
+        const configs = [
+            {},
+            {
+                mode: 'default',
+                'obfs-opts': {
+                    mode: 'shadow-tls',
+                    host: 'mask.example.com',
+                    password: 'shadow-pass',
+                    version: 3,
+                    alpn: [],
+                    'name-cert-verify': 'cert.example.com',
+                    'skip-cert-verify': false,
+                },
+            },
+            {
+                mode: 'unshaped',
+                'obfs-opts': {
+                    mode: 'restls',
+                    host: 'mask.example.com',
+                    password: 'restls-pass',
+                    'version-hint': 'tls13',
+                },
+            },
+            {
+                mode: 'unsafe-raw',
+                'obfs-opts': {
+                    mode: 'jls',
+                    host: 'mask.example.com',
+                    username: 'test-user',
+                    password: 'jls-pass',
+                },
+            },
+        ].map((config, index) => ({
+            type: 'snell',
+            name: `Snell v6 ${index}`,
+            server: 'snell.example.com',
+            port: 44046,
+            version: 6,
+            psk: '测试密码',
+            udp: index % 2 === 0,
+            reuse: index % 2 !== 0,
+            ...config,
+        }));
+        const proxies = ProxyUtils.parse(
+            ProxyUtils.yaml.safeDump({ proxies: configs }),
+        );
+
+        expect(loadProducedYaml('Mihomo', proxies).proxies).to.deep.equal(
+            configs,
+        );
+    });
+
+    it('filters invalid Mihomo Snell v6 settings and removes mode from older versions', function () {
+        const proxies = [
+            { mode: 'unknown' },
+            { 'obfs-opts': { mode: 'http' } },
+            { 'obfs-opts': { mode: 'tls' } },
+            { psk: 'x'.repeat(11) },
+            { psk: 'x'.repeat(256) },
+            { psk: 'x'.repeat(255) },
+            { version: 5 },
+        ].map((config, index) => ({
+            type: 'snell',
+            name: `Snell ${index}`,
+            server: 'snell.example.com',
+            port: 44046,
+            version: '6',
+            mode: 'unshaped',
+            psk: 'snell-test-psk',
+            ...config,
+        }));
+        const { result } = captureErrors(() =>
+            produceInternal('Mihomo', proxies),
+        );
+
+        expect(
+            result.map(({ name, version, mode }) => [name, version, mode]),
+        ).to.deep.equal([
+            ['Snell 5', 6, 'unshaped'],
+            ['Snell 6', 5, undefined],
+        ]);
+    });
+
+    it('validates legacy Mihomo Snell options and handles the default version', function () {
+        const proxies = [
+            { name: 'default', 'obfs-opts': { mode: 'http' } },
+            { name: 'zero', version: 0, 'obfs-opts': { mode: 'tls' } },
+            { name: 'v5', version: ' 5 ', 'obfs-opts': { mode: 'http' } },
+            {
+                name: 'invalid obfs',
+                version: 5,
+                'obfs-opts': { mode: 'unknown' },
+            },
+            { name: 'invalid obfs options', version: 4, 'obfs-opts': 'http' },
+            { name: 'missing PSK', version: 3, psk: undefined },
+        ].map((config) => ({
+            type: 'snell',
+            server: 'snell.example.com',
+            port: 44046,
+            psk: 'short',
+            udp: true,
+            ...config,
+        }));
+
+        const { result } = captureErrors(() =>
+            loadProducedYaml('Mihomo', proxies),
+        );
+        expect(
+            result.proxies.map(({ name, version, udp }) => [
+                name,
+                version,
+                udp,
+            ]),
+        ).to.deep.equal([
+            ['default', undefined, undefined],
+            ['zero', 0, undefined],
+            ['v5', 5, true],
+        ]);
     });
 
     it('keeps supported Snell in sing-box by default', function () {
@@ -1035,6 +1167,40 @@ describe('Proxy structured producers', function () {
         });
     });
 
+    it('uses Mihomo UoT versions for sing-box Shadowsocks with and without ShadowTLS', function () {
+        const ss = {
+            type: 'ss',
+            name: 'SS',
+            server: 'ss.example.com',
+            port: 443,
+            cipher: 'chacha20-ietf-poly1305',
+            password: 'test',
+        };
+        const shadowTLS = {
+            plugin: 'shadow-tls',
+            'plugin-opts': { host: 'mask.example.com', version: 2 },
+        };
+        for (const plugin of [{}, shadowTLS]) {
+            for (const [options, version] of [
+                [{ 'udp-over-tcp': true }, 1],
+                [{ uot: true }, 1],
+                [{ 'udp-over-tcp': true, 'udp-over-tcp-version': '1' }, 1],
+                [{ uot: true, 'udp-over-tcp-version': 2 }, 2],
+            ]) {
+                const [outbound] = loadProducedJson('sing-box', {
+                    ...ss,
+                    ...plugin,
+                    ...options,
+                }).outbounds;
+                expect(outbound.type).to.equal('shadowsocks');
+                expect(outbound.udp_over_tcp).to.deep.equal({
+                    enabled: true,
+                    version,
+                });
+            }
+        }
+    });
+
     it('exports Shadowsocks shadow-tls plugin TLS options to sing-box', function () {
         const [proxy] = ProxyUtils.parse(`proxies:
   - name: SS ShadowTLS ALPN
@@ -1229,6 +1395,73 @@ describe('Proxy structured producers', function () {
                 type: 'grpc',
                 service_name: 'trojan-service',
             },
+        });
+    });
+
+    describe('Loon Trojan gRPC exports', function () {
+        const input = [
+            'Trojan TLS=Trojan,tls.example.com,443,"secret",transport=grpc,grpc-service-name=secure,sni=sni.example.com',
+            'Trojan h2c=Trojan,h2c.example.com,8080,"secret",transport=grpc,grpc-service-name=plain,over-tls=false',
+        ].join('\n');
+
+        for (const target of ['Clash', 'Mihomo']) {
+            it(`filters h2c and keeps TLS in ${target} by default`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies),
+                );
+                expect(result.proxies).to.have.length(1);
+                expectSubset(result.proxies[0], {
+                    name: 'Trojan TLS',
+                    type: 'trojan',
+                    network: 'grpc',
+                    sni: 'sni.example.com',
+                    'grpc-opts': { 'grpc-service-name': 'secure' },
+                });
+                expect(result.proxies[0]).not.to.have.property('tls');
+                expect(errors).to.have.length(1);
+                expect(errors[0]).to.include('Trojan gRPC over h2c');
+                expect(errors[0]).to.include('Trojan h2c');
+            });
+
+            it(`exports h2c with tls false when unsupported ${target} proxies are included`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies, {
+                        'include-unsupported-proxy': true,
+                    }),
+                );
+                expect(result.proxies).to.have.length(2);
+                expectSubset(result.proxies[1], {
+                    name: 'Trojan h2c',
+                    type: 'trojan',
+                    network: 'grpc',
+                    tls: false,
+                    'grpc-opts': { 'grpc-service-name': 'plain' },
+                });
+                expect(errors).to.be.empty;
+            });
+        }
+
+        it('preserves h2c and TLS in sing-box', function () {
+            const { outbounds } = loadProducedJson(
+                'sing-box',
+                ProxyUtils.parse(input),
+            );
+            expect(outbounds).to.have.length(2);
+            const [secure, cleartext] = outbounds;
+            expectSubset(secure, {
+                tag: 'Trojan TLS',
+                type: 'trojan',
+                tls: { enabled: true, server_name: 'sni.example.com' },
+                transport: { type: 'grpc', service_name: 'secure' },
+            });
+            expectSubset(cleartext, {
+                tag: 'Trojan h2c',
+                type: 'trojan',
+                transport: { type: 'grpc', service_name: 'plain' },
+            });
+            expect(cleartext).not.to.have.property('tls');
         });
     });
 
@@ -2294,6 +2527,7 @@ describe('Proxy structured producers', function () {
             uuid: UUID,
             password: 'secret',
             tfo: true,
+            alpn: [],
         };
 
         const internal = produceInternal('Stash', proxy)[0];
@@ -2342,7 +2576,7 @@ describe('Proxy structured producers', function () {
             name: 'Stash Reality Custom Flow',
             network: 'tcp',
             flow: 'xtls-rprx-unknown',
-            servername: 'sni.example.com',
+            sni: 'sni.example.com',
             'reality-opts': {
                 'public-key': 'pubkey',
                 'short-id': '08',
@@ -2353,7 +2587,7 @@ describe('Proxy structured producers', function () {
             name: 'Stash Reality Custom Flow',
             network: 'tcp',
             flow: 'xtls-rprx-unknown',
-            servername: 'sni.example.com',
+            sni: 'sni.example.com',
             'reality-opts': {
                 'public-key': 'pubkey',
                 'short-id': '08',
@@ -2384,7 +2618,7 @@ describe('Proxy structured producers', function () {
         expectSubset(internal[0], {
             type: 'vless',
             name: 'Implicit TCP Reality',
-            servername: 'sni.example.com',
+            sni: 'sni.example.com',
             'reality-opts': {
                 'public-key': 'pubkey',
                 'short-id': '08',
@@ -2408,7 +2642,7 @@ describe('Proxy structured producers', function () {
             type: 'vless',
             name: 'No Flow',
             network: 'tcp',
-            servername: 'sni.example.com',
+            sni: 'sni.example.com',
             'reality-opts': {
                 'public-key': 'pubkey',
                 'short-id': '08',
@@ -2418,7 +2652,7 @@ describe('Proxy structured producers', function () {
             type: 'vless',
             name: 'No Flow',
             network: 'tcp',
-            servername: 'sni.example.com',
+            sni: 'sni.example.com',
             'reality-opts': {
                 'public-key': 'pubkey',
                 'short-id': '08',
@@ -2426,7 +2660,40 @@ describe('Proxy structured producers', function () {
         });
     });
 
-    it('keeps Stash VLESS TCP REALITY and Encryption nodes while filtering non-tcp REALITY', function () {
+    it('keeps Stash VLESS TCP and XHTTP Reality nodes and VLESS Encryption', function () {
+        const xhttpOpts = {
+            host: 'cdn.example.com',
+            path: '/xhttp',
+            mode: 'auto',
+            'reuse-settings': {
+                'max-concurrency': '16-32',
+                'h-max-request-times': '600-900',
+                'h-max-reusable-secs': '1800-3000',
+            },
+        };
+        const xhttpJson = JSON.stringify({
+            type: 'vless',
+            name: 'XHTTP JSON',
+            server: 'vless-xhttp.example.com',
+            port: 443,
+            uuid: UUID,
+            tls: true,
+            servername: 'sni.example.com',
+            encryption: 'none',
+            network: 'xhttp',
+            'xhttp-opts': xhttpOpts,
+            'reality-opts': {
+                'public-key': 'pubkey',
+                'short-id': '08',
+            },
+        });
+        const extra = encodeURIComponent(
+            JSON.stringify({ mode: 'auto', xPaddingBytes: '100-1000' }),
+        );
+        const xhttpUri =
+            `vless://${UUID}@vless-xhttp.example.com:443?type=xhttp&encryption=none&path=%2Ftestxhttp&host=&mode=auto` +
+            `&x_padding_bytes=100-1000&extra=${extra}&security=reality&support-x25519mlkem768=true` +
+            '&pbk=pubkey&fp=chrome&sni=sni.example.com&sid=11&spx=%2Ftest#XHTTP%20URI';
         const proxies = [
             {
                 type: 'vless',
@@ -2474,22 +2741,7 @@ describe('Proxy structured producers', function () {
                     'short-id': '08',
                 },
             },
-            {
-                type: 'vless',
-                name: 'XHTTP',
-                server: 'vless-xhttp.example.com',
-                port: 443,
-                uuid: UUID,
-                tls: true,
-                network: 'xhttp',
-                'xhttp-opts': {
-                    path: '/xhttp',
-                },
-                'reality-opts': {
-                    'public-key': 'pubkey',
-                    'short-id': '08',
-                },
-            },
+            ...ProxyUtils.parse(`${xhttpJson}\n${xhttpUri}`),
             {
                 type: 'vless',
                 name: 'Encrypted VLESS',
@@ -2509,18 +2761,40 @@ describe('Proxy structured producers', function () {
         const internal = produceInternal('Stash', proxies);
         const external = loadProducedYaml('Stash', proxies);
 
-        expect(internal).to.have.length(3);
-        expect(external.proxies).to.have.length(3);
-        expect(internal.map((proxy) => proxy.name)).to.deep.equal([
+        const names = [
             'Supported Reality',
             'Custom Flow',
+            'Reality WS',
+            'XHTTP JSON',
+            'XHTTP URI',
             'Encrypted VLESS',
-        ]);
-        expect(external.proxies.map((proxy) => proxy.name)).to.deep.equal([
-            'Supported Reality',
-            'Custom Flow',
-            'Encrypted VLESS',
-        ]);
+        ];
+        for (const output of [internal, external.proxies]) {
+            expect(output.map((proxy) => proxy.name)).to.deep.equal(names);
+            expectSubset(output[3], {
+                network: 'xhttp',
+                tls: true,
+                sni: 'sni.example.com',
+                'xhttp-opts': xhttpOpts,
+                'reality-opts': { 'public-key': 'pubkey', 'short-id': '08' },
+            });
+            expectSubset(output[4], {
+                network: 'xhttp',
+                tls: true,
+                sni: 'sni.example.com',
+                'client-fingerprint': 'chrome',
+                'xhttp-opts': {
+                    path: '/testxhttp',
+                    mode: 'auto',
+                    'x-padding-bytes': '100-1000',
+                },
+                'reality-opts': {
+                    'public-key': 'pubkey',
+                    'short-id': '11',
+                    'support-x25519mlkem768': true,
+                },
+            });
+        }
         expectSubset(internal[0], {
             type: 'vless',
             name: 'Supported Reality',
@@ -2530,7 +2804,7 @@ describe('Proxy structured producers', function () {
             name: 'Custom Flow',
             flow: 'xtls-rprx-unknown',
         });
-        expectSubset(internal[2], {
+        expectSubset(internal[5], {
             type: 'vless',
             name: 'Encrypted VLESS',
             encryption: 'aes-128-gcm',
@@ -2544,7 +2818,7 @@ describe('Proxy structured producers', function () {
             name: 'Custom Flow',
             flow: 'xtls-rprx-unknown',
         });
-        expectSubset(external.proxies[2], {
+        expectSubset(external.proxies[5], {
             type: 'vless',
             name: 'Encrypted VLESS',
             encryption: 'aes-128-gcm',
@@ -2763,6 +3037,57 @@ describe('Proxy structured producers', function () {
             servername: 'a.com',
         });
         // expect(external.proxies[0]).to.not.have.property('sni');
+    });
+
+    it('maps IP version aliases into Egern internal and YAML output', function () {
+        const cases = [
+            ['dual', 'dual_stack'],
+            ['ipv4', 'v4_only'],
+            ['ipv6', 'v6_only'],
+            ['v4-only', 'v4_only'],
+            ['v6-only', 'v6_only'],
+            ['ipv4-prefer', 'v4_prefer'],
+            ['ipv6-prefer', 'v6_prefer'],
+            ['prefer-v4', 'v4_prefer'],
+            ['prefer-v6', 'v6_prefer'],
+            ['dual_stack', 'dual_stack'],
+            ['v4_only', 'v4_only'],
+            ['v6_only', 'v6_only'],
+            ['v4_prefer', 'v4_prefer'],
+            ['v6_prefer', 'v6_prefer'],
+            [undefined, undefined],
+            [null, undefined],
+            ['', undefined],
+        ];
+        const proxies = cases.map(([ipVersion], index) => ({
+            type: 'ss',
+            name: `Egern IP Version ${index}`,
+            server: 'ss.example.com',
+            port: 8388,
+            cipher: 'aes-128-gcm',
+            password: 'secret',
+            'ip-version': ipVersion,
+        }));
+
+        for (const output of [
+            produceInternal('Egern', proxies),
+            loadProducedYaml('Egern', proxies).proxies,
+            loadProducedYaml('Egern', proxies, { prettyYaml: true }).proxies,
+        ]) {
+            expect(output).to.have.length(cases.length);
+            output.forEach(({ shadowsocks }, index) => {
+                const expected = cases[index][1];
+                if (expected === undefined) {
+                    expect(shadowsocks).to.not.have.property('ip_version');
+                } else {
+                    expect(shadowsocks).to.have.property(
+                        'ip_version',
+                        expected,
+                    );
+                }
+                expect(shadowsocks).to.not.have.property('ip-version');
+            });
+        }
     });
 
     it('maps shadowsocks shadow-tls plugin objects into Egern nested structures', function () {
@@ -3108,35 +3433,60 @@ describe('Proxy structured producers', function () {
         });
     });
 
-    it('emits Egern Hysteria2 upload bandwidth as bandwidth', function () {
-        const proxy = {
+    it('emits Egern Hysteria2 bandwidth_up and bandwidth_down with units', function () {
+        const cases = [
+            [
+                'Up Only',
+                { up: '50 Mbps' },
+                { bandwidth_up: 50, bandwidth_down: 0 },
+            ],
+            [
+                'Up And Down',
+                { up: '1 Gbps', down: '512 kbps' },
+                { bandwidth_up: 1000, bandwidth_down: '512 kbps' },
+            ],
+            ['Down Only', { down: 100 }, { bandwidth_down: 100 }],
+            [
+                'Units',
+                { up: '100 KBps', down: '1g' },
+                { bandwidth_up: '800 kbps', bandwidth_down: 1000 },
+            ],
+            ['Invalid', { up: 'fast', down: 0 }, {}],
+        ];
+        const proxies = cases.map(([name, bandwidth]) => ({
             type: 'hysteria2',
-            name: 'Egern Hysteria2 Bandwidth',
+            name: `Egern Hysteria2 ${name}`,
             server: 'hy2.example.com',
             port: 443,
             password: 'secret',
-            up: '50 Mbps',
             sni: 'peer.example.com',
-        };
+            ...bandwidth,
+        }));
 
-        const internal = produceInternal('Egern', proxy)[0];
-        const external = loadProducedYaml('Egern', proxy);
+        const { result: internal, warnings } = captureWarns(() =>
+            produceInternal('Egern', proxies),
+        );
+        const external = loadProducedYaml('Egern', proxies);
 
-        expectSubset(internal, {
-            hysteria2: {
-                name: 'Egern Hysteria2 Bandwidth',
-                bandwidth: 50,
-            },
-        });
-        expectSubset(external.proxies[0], {
-            hysteria2: {
-                name: 'Egern Hysteria2 Bandwidth',
-                bandwidth: 50,
-            },
-        });
+        expect(warnings.join('\n')).to.include('up fast');
+        for (const output of [internal, external.proxies]) {
+            expect(output).to.have.length(cases.length);
+            output.forEach(({ hysteria2 }, index) => {
+                const [name, , expected] = cases[index];
+                expect(hysteria2.name).to.equal(`Egern Hysteria2 ${name}`);
+                expect(hysteria2).to.not.have.property('bandwidth');
+                for (const key of ['bandwidth_up', 'bandwidth_down']) {
+                    if (Object.hasOwn(expected, key)) {
+                        expect(hysteria2[key], key).to.equal(expected[key]);
+                    } else {
+                        expect(hysteria2, key).to.not.have.property(key);
+                    }
+                }
+            });
+        }
     });
 
-    it('emits Egern Snell versions 1 through 5', function () {
+    it('emits Egern Snell versions 1 through 5 with HTTP obfs', function () {
         const proxies = [1, 2, 3, 4, 5, 6, '4x'].map((version) => ({
             type: 'snell',
             name: `Egern Snell ${version}`,
@@ -3448,6 +3798,913 @@ describe('Proxy structured producers', function () {
                     },
                 },
             );
+        }
+    });
+
+    it('emits Egern Snell v6 modes, obfs uri, udp port and v1 aes', function () {
+        const snell = (name, options) => ({
+            type: 'snell',
+            name,
+            server: 'snell.example.com',
+            port: 44046,
+            psk: 'secret-psk-123',
+            ...options,
+        });
+        const obfs = (mode, path) => ({
+            'obfs-opts': { mode, host: 'obfs.example.com', path },
+        });
+        const proxies = [
+            snell('Egern Snell 6', {
+                version: 6,
+                mode: 'Unshaped',
+                reuse: true,
+                udp: true,
+                'udp-port': 8443,
+            }),
+            snell('Egern Snell 6 Default', { version: 6 }),
+            snell('Egern Snell 7', { version: 7 }),
+            snell('Egern Snell 6 Obfs', { version: 6, ...obfs('http') }),
+            snell('Egern Snell 6 Bad Mode', { version: 6, mode: 'fast' }),
+            snell('Egern Snell 4 TLS', { version: 4, ...obfs('tls') }),
+            snell('Egern Snell 3 TLS', { version: 3, ...obfs('tls') }),
+            snell('Egern Snell 4 HTTP', {
+                version: 4,
+                'udp-port': 8443,
+                ...obfs('http', '/obfs'),
+            }),
+            snell('Egern Snell 1 AES', {
+                version: 1,
+                aes: true,
+                mode: 'default',
+                udp: true,
+                'udp-port': 8443,
+            }),
+            snell('Egern Snell 5 Mode', { version: 5, mode: 'unshaped' }),
+        ];
+        const getProxy = (items, name) =>
+            items.find((item) => item.snell?.name === name)?.snell;
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            expect(output.map((item) => item.snell.name)).to.deep.equal([
+                'Egern Snell 6',
+                'Egern Snell 6 Default',
+                'Egern Snell 3 TLS',
+                'Egern Snell 4 HTTP',
+                'Egern Snell 1 AES',
+                'Egern Snell 5 Mode',
+            ]);
+            expectSubset(getProxy(output, 'Egern Snell 6'), {
+                version: 6,
+                mode: 'unshaped',
+                reuse: true,
+                udp_relay: true,
+                udp_port: 8443,
+            });
+            expect(getProxy(output, 'Egern Snell 6').obfs).to.equal(undefined);
+            expect(
+                getProxy(output, 'Egern Snell 6 Default'),
+            ).to.not.have.property('mode');
+            expectSubset(getProxy(output, 'Egern Snell 3 TLS'), {
+                obfs: 'tls',
+                obfs_host: 'obfs.example.com',
+            });
+            expectSubset(getProxy(output, 'Egern Snell 4 HTTP'), {
+                obfs: 'http',
+                obfs_host: 'obfs.example.com',
+                obfs_uri: '/obfs',
+                udp_port: 8443,
+            });
+            const v1 = getProxy(output, 'Egern Snell 1 AES');
+            expect(v1).to.have.property('aes', true);
+            for (const key of ['mode', 'udp_relay', 'udp_port']) {
+                expect(v1).to.not.have.property(key);
+            }
+            expect(getProxy(output, 'Egern Snell 5 Mode')).to.not.have.property(
+                'mode',
+            );
+        }
+    });
+
+    it('emits Egern HTTPUpgrade transports for VMess, VLESS and Trojan', function () {
+        const proxies = [
+            {
+                type: 'vmess',
+                name: 'Egern VMess HTTPUpgrade',
+                server: 'vmess.example.com',
+                port: 80,
+                uuid: UUID,
+                cipher: 'auto',
+                network: 'ws',
+                'ws-opts': {
+                    path: '/hu',
+                    headers: { Host: 'cdn.example.com' },
+                    'v2ray-http-upgrade': true,
+                    'v2ray-http-upgrade-fast-open': true,
+                },
+            },
+            {
+                type: 'vless',
+                name: 'Egern VLESS HTTPUpgrade TLS',
+                server: 'vless.example.com',
+                port: 443,
+                uuid: UUID,
+                tls: true,
+                sni: 'sni.example.com',
+                'skip-cert-verify': true,
+                'tls-fingerprint': 'SHA256:UPGRADE',
+                network: 'ws',
+                'ws-opts': {
+                    path: '/hu',
+                    headers: {
+                        Host: 'cdn.example.com',
+                        Authorization: 'Bearer token',
+                    },
+                    'v2ray-http-upgrade': true,
+                },
+            },
+            {
+                type: 'vless',
+                name: 'Egern VLESS 3x-ui HTTPUpgrade',
+                server: 'vless.example.com',
+                port: 80,
+                uuid: UUID,
+                network: 'httpupgrade',
+                'http-upgrade-opts': { path: '/up' },
+            },
+            {
+                type: 'trojan',
+                name: 'Egern Trojan HTTPUpgrade',
+                server: 'trojan.example.com',
+                port: 443,
+                password: 'secret',
+                sni: 'trojan-sni.example.com',
+                network: 'ws',
+                'ws-opts': {
+                    headers: { Host: 'cdn.example.com' },
+                    'v2ray-http-upgrade': true,
+                },
+            },
+            {
+                type: 'vless',
+                name: 'Egern VLESS HTTPUpgrade REALITY',
+                server: 'vless.example.com',
+                port: 443,
+                uuid: UUID,
+                tls: true,
+                network: 'ws',
+                'ws-opts': { 'v2ray-http-upgrade': true },
+                'reality-opts': { 'public-key': 'pub' },
+            },
+        ];
+        const getProxy = (items, type, name) =>
+            items.find((item) => item[type]?.name === name)?.[type];
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            expect(output).to.have.length(4);
+            const vmess = getProxy(output, 'vmess', 'Egern VMess HTTPUpgrade');
+            expectSubset(vmess.transport, {
+                http_upgrade: {
+                    path: '/hu',
+                    headers: { Host: 'cdn.example.com' },
+                },
+            });
+            expect(vmess.transport.http_upgrade).to.not.have.property(
+                'fast_open',
+            );
+            expectSubset(
+                getProxy(output, 'vless', 'Egern VLESS HTTPUpgrade TLS'),
+                {
+                    transport: {
+                        http_upgrade_tls: {
+                            path: '/hu',
+                            headers: {
+                                Host: 'cdn.example.com',
+                                Authorization: 'Bearer token',
+                            },
+                            sni: 'sni.example.com',
+                            skip_tls_verify: true,
+                            fingerprint_sha256: 'SHA256:UPGRADE',
+                        },
+                    },
+                },
+            );
+            expectSubset(
+                getProxy(output, 'vless', 'Egern VLESS 3x-ui HTTPUpgrade'),
+                { transport: { http_upgrade: { path: '/up' } } },
+            );
+            const trojan = getProxy(
+                output,
+                'trojan',
+                'Egern Trojan HTTPUpgrade',
+            );
+            expect(trojan.http_upgrade).to.deep.equal({
+                path: '/',
+                headers: { Host: 'cdn.example.com' },
+            });
+            expect(trojan.websocket).to.equal(undefined);
+        }
+    });
+
+    it('emits Egern XHTTP transports for VLESS and VMess', function () {
+        const base = {
+            server: 'xhttp.example.com',
+            port: 443,
+            uuid: UUID,
+            network: 'xhttp',
+        };
+        const proxies = [
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP TLS',
+                tls: true,
+                sni: 'sni.example.com',
+                alpn: ['h2'],
+                'skip-cert-verify': true,
+                'tls-fingerprint': 'SHA256:XHTTP',
+                'xhttp-opts': {
+                    path: '/xhttp',
+                    host: 'cdn.example.com',
+                    mode: 'stream-up',
+                    headers: { 'X-Test': '1' },
+                    'no-grpc-header': true,
+                    'x-padding-bytes': '100-1000',
+                    'x-padding-obfs-mode': true,
+                    'x-padding-method': 'tokenish',
+                    'sc-max-each-post-bytes': 1000000,
+                    'sc-min-posts-interval-ms': '-1',
+                    'session-table': 'Base62',
+                    'session-length': '16-32',
+                    'max-receive-buffer-per-stream': 4194304,
+                    'reuse-settings': {
+                        'max-connections': '4-8',
+                        'h-keep-alive-period': '30',
+                    },
+                },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP REALITY',
+                tls: true,
+                sni: 'reality.example.com',
+                alpn: ['h3'],
+                'tls-fingerprint': 'SHA256:XHTTP',
+                'reality-opts': { 'public-key': 'pub', 'short-id': '01' },
+                'xhttp-opts': { path: '/r' },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP Plain',
+                port: 80,
+                'xhttp-opts': { path: '/p', mode: 'packet-up' },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP H3',
+                tls: true,
+                alpn: ['h3'],
+            },
+            {
+                ...base,
+                type: 'vmess',
+                name: 'Egern VMess XHTTP',
+                cipher: 'auto',
+                tls: true,
+                'xhttp-opts': { path: '/vm' },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP Plain stream-one',
+                port: 80,
+                'xhttp-opts': { mode: 'stream-one' },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP Plain HTTP/1.1 stream-up',
+                port: 80,
+                alpn: ['http/1.1'],
+                'xhttp-opts': { mode: 'stream-up' },
+            },
+            {
+                ...base,
+                type: 'vless',
+                name: 'Egern XHTTP Unknown Mode',
+                tls: true,
+                'xhttp-opts': { mode: 'fast' },
+            },
+        ];
+        const getXhttp = (items, type, name) =>
+            items.find((item) => item[type]?.name === name)?.[type]?.transport
+                ?.xhttp;
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            // 写明 HTTP/1.1 的 stream-up 与未知 mode 丢弃
+            expect(output).to.have.length(6);
+            // 明文没指定 HTTP 版本的 stream-one 走 h2c，与 mihomo 相同
+            expect(
+                getXhttp(output, 'vless', 'Egern XHTTP Plain stream-one'),
+            ).to.deep.equal({
+                mode: 'stream-one',
+                tls: false,
+                alpn: 'h2',
+            });
+            const tls = getXhttp(output, 'vless', 'Egern XHTTP TLS');
+            expectSubset(tls, {
+                path: '/xhttp',
+                host: 'cdn.example.com',
+                mode: 'stream-up',
+                headers: { 'X-Test': '1' },
+                tls: true,
+                sni: 'sni.example.com',
+                alpn: 'h2',
+                skip_tls_verify: true,
+                fingerprint_sha256: 'SHA256:XHTTP',
+            });
+            expect(tls.extra).to.deep.equal({
+                x_padding_bytes: '100-1000',
+                x_padding_obfs_mode: true,
+                x_padding_method: 'tokenish',
+                no_grpc_header: true,
+                session_table: 'Base62',
+                session_length: '16-32',
+                sc_max_each_post_bytes: 1000000,
+                sc_min_posts_interval_ms: '-1',
+                xmux: { max_connections: '4-8', h_keep_alive_period: 30 },
+            });
+
+            const reality = getXhttp(output, 'vless', 'Egern XHTTP REALITY');
+            expectSubset(reality, {
+                path: '/r',
+                tls: true,
+                sni: 'reality.example.com',
+                reality: { public_key: 'pub', short_id: '01' },
+            });
+            // REALITY 下总是 HTTP/2，h3 不输出；证书指纹也不用
+            expect(reality).to.not.have.property('alpn');
+            expect(reality).to.not.have.property('fingerprint_sha256');
+
+            const plain = getXhttp(output, 'vless', 'Egern XHTTP Plain');
+            expect(plain).to.deep.equal({
+                path: '/p',
+                mode: 'packet-up',
+                tls: false,
+            });
+            expectSubset(getXhttp(output, 'vless', 'Egern XHTTP H3'), {
+                tls: true,
+                sni: 'xhttp.example.com',
+                alpn: 'h3',
+            });
+            expectSubset(getXhttp(output, 'vmess', 'Egern VMess XHTTP'), {
+                path: '/vm',
+                tls: true,
+            });
+        }
+    });
+
+    it('fills in Egern XHTTP download settings from mihomo and Xray sources', function () {
+        const [clash] = ProxyUtils.parse(`proxies:
+  - name: XHTTP mihomo
+    type: vless
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+    servername: upload-sni.example.com
+    alpn: [h2]
+    skip-cert-verify: true
+    xhttp-opts:
+      path: /xhttp
+      host: cdn.example.com
+      mode: stream-up
+      x-padding-bytes: 100-1000
+      reuse-settings: {max-connections: 2}
+      download-settings:
+        server: download.example.com
+        path: /down
+        reuse-settings: {max-concurrency: 4}
+`);
+        const extra = encodeURIComponent(
+            JSON.stringify({
+                xPaddingBytes: '200-400',
+                downloadSettings: {
+                    address: 'download.example.com',
+                    port: 8443,
+                    network: 'xhttp',
+                    security: 'tls',
+                    tlsSettings: {
+                        serverName: 'download-sni.example.com',
+                        alpn: ['http/1.1'],
+                    },
+                    xhttpSettings: {
+                        path: '/down',
+                        host: 'dl.example.com',
+                        extra: {
+                            xPaddingBytes: '10-20',
+                            xmux: { maxConnections: 1 },
+                        },
+                    },
+                },
+            }),
+        );
+        const [uri] = ProxyUtils.parse(
+            `vless://${UUID}@upload.example.com:443?type=xhttp&mode=stream-up&security=reality&pbk=upload-pubkey&sid=ab&sni=upload-sni.example.com&path=%2Fxhttp&extra=${extra}#XHTTP%20Xray`,
+        );
+        const node = (name, xhttpOpts, options = {}) => ({
+            type: 'vless',
+            name,
+            server: 'upload.example.com',
+            port: 443,
+            uuid: UUID,
+            network: 'xhttp',
+            tls: true,
+            'reality-opts': { 'public-key': 'upload-pubkey' },
+            'xhttp-opts': { mode: 'stream-up', ...xhttpOpts },
+            ...options,
+        });
+        const proxies = [
+            clash,
+            uri,
+            // mihomo 用空 public-key 取消继承上行 REALITY，TLS 仍沿用上行
+            node(
+                'XHTTP mihomo REALITY Cancelled',
+                {
+                    'download-settings': {
+                        server: 'download.example.com',
+                        'reality-opts': { 'public-key': '' },
+                    },
+                },
+                { _mihomo_xhttp_download: true },
+            ),
+            // Xboard 留空的下行模板：下行沿用上行线路
+            node('XHTTP Empty Download Address', {
+                'download-settings': { port: 443 },
+            }),
+            // Xray 写法的下行没有端口，无法连接
+            node('XHTTP Download Without Port', {
+                'download-settings': { server: 'download.example.com' },
+            }),
+        ];
+        const getXhttp = (items, name) =>
+            items.find((item) => item.vless?.name === name)?.vless?.transport
+                ?.xhttp;
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            expect(output.map((item) => item.vless.name)).to.deep.equal([
+                'XHTTP mihomo',
+                'XHTTP Xray',
+                'XHTTP mihomo REALITY Cancelled',
+                'XHTTP Empty Download Address',
+            ]);
+
+            const mihomo = getXhttp(output, 'XHTTP mihomo');
+            expectSubset(mihomo.extra, {
+                x_padding_bytes: '100-1000',
+                xmux: { max_connections: 2 },
+            });
+            // 未设置的项沿用节点本身，XMUX 由下行自己的替换
+            expect(mihomo.extra.download_settings).to.deep.equal({
+                address: 'download.example.com',
+                port: 443,
+                path: '/down',
+                host: 'cdn.example.com',
+                tls: true,
+                sni: 'upload-sni.example.com',
+                alpn: 'h2',
+                skip_tls_verify: true,
+                extra: {
+                    x_padding_bytes: '100-1000',
+                    xmux: { max_concurrency: 4 },
+                },
+            });
+
+            const xray = getXhttp(output, 'XHTTP Xray');
+            expectSubset(xray, {
+                path: '/xhttp',
+                mode: 'stream-up',
+                reality: { public_key: 'upload-pubkey', short_id: 'ab' },
+                extra: { x_padding_bytes: '200-400' },
+            });
+            // 各项自成一体，不继承上行的 REALITY 与填充
+            expect(xray.extra.download_settings).to.deep.equal({
+                address: 'download.example.com',
+                port: 8443,
+                path: '/down',
+                host: 'dl.example.com',
+                tls: true,
+                sni: 'download-sni.example.com',
+                alpn: 'http/1.1',
+                extra: {
+                    x_padding_bytes: '10-20',
+                    // 分享链接的 XMUX 解析成字符串区间，Egern 同样接受
+                    xmux: { max_connections: '1' },
+                },
+            });
+
+            const cancelled = getXhttp(output, 'XHTTP mihomo REALITY Cancelled')
+                .extra.download_settings;
+            expectSubset(cancelled, {
+                address: 'download.example.com',
+                port: 443,
+                tls: true,
+            });
+            expect(cancelled).to.not.have.property('reality');
+
+            expect(
+                getXhttp(output, 'XHTTP Empty Download Address'),
+            ).to.not.have.property('extra');
+        }
+    });
+
+    it('emits Egern VLESS encryption and Vision over any transport with it', function () {
+        const key = 'ptjHQxBQxTJ9MWr2cd5qWIflBSACHOevTauCQwa_71U';
+        const vless = (name, options) => ({
+            type: 'vless',
+            name,
+            server: 'vless.example.com',
+            port: 443,
+            uuid: UUID,
+            ...options,
+        });
+        const proxies = [
+            vless('Egern VLESS Encryption WS', {
+                encryption: `mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.${key}`,
+                flow: 'xtls-rprx-vision',
+                network: 'ws',
+                'ws-opts': { path: '/ws' },
+            }),
+            vless('Egern VLESS Encryption TCP', {
+                encryption: `mlkem768x25519plus.xorpub.1rtt.${key}`,
+                flow: 'xtls-rprx-vision-udp443',
+            }),
+            vless('Egern VLESS Vision TLS', {
+                encryption: 'none',
+                flow: 'xtls-rprx-vision-udp443',
+                tls: true,
+                sni: 'sni.example.com',
+            }),
+            vless('Egern VLESS Bad Encryption', {
+                encryption: 'aes-128-gcm',
+            }),
+        ];
+        const getProxy = (items, name) =>
+            items.find((item) => item.vless?.name === name)?.vless;
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            expect(output).to.have.length(3);
+            expectSubset(getProxy(output, 'Egern VLESS Encryption WS'), {
+                encryption: `mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.${key}`,
+                flow: 'xtls-rprx-vision',
+                transport: { ws: { path: '/ws' } },
+            });
+            expectSubset(getProxy(output, 'Egern VLESS Encryption TCP'), {
+                encryption: `mlkem768x25519plus.xorpub.1rtt.${key}`,
+                flow: 'xtls-rprx-vision-udp443',
+            });
+            const vision = getProxy(output, 'Egern VLESS Vision TLS');
+            expectSubset(vision, {
+                flow: 'xtls-rprx-vision-udp443',
+                transport: { tls: { sni: 'sni.example.com' } },
+            });
+            expect(vision).to.not.have.property('encryption');
+        }
+    });
+
+    it('keeps certificate pins, REALITY cancellation and SNI right on Egern XHTTP downloads', function () {
+        const key = 'ptjHQxBQxTJ9MWr2cd5qWIflBSACHOevTauCQwa_71U';
+        const pin = 'a'.repeat(64);
+        const ownPin = 'b'.repeat(64);
+        const node = (name, options) => `  - name: ${name}
+    type: vless
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+${options}`;
+        const proxies = ProxyUtils.parse(`proxies:
+${node(
+    'Pinned',
+    `    skip-cert-verify: true
+    fingerprint: ${pin}
+    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        path: /down`,
+)}
+${node(
+    'Own Pin',
+    `    fingerprint: ${pin}
+    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        server: download.example.com
+        fingerprint: ${ownPin}`,
+)}
+${node(
+    'No SNI',
+    `    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        server: download.example.com`,
+)}
+${node(
+    'Explicit SNI',
+    `    servername: upload.example.com
+    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        server: 192.0.2.10`,
+)}
+${node(
+    'REALITY Cancelled',
+    `    servername: www.example.com
+    reality-opts: {public-key: ${key}, short-id: ab}
+    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        server: download.example.com
+        servername: download.example.com
+        reality-opts: {public-key: '', short-id: ab}`,
+)}
+`);
+        const getProxy = (output, name) =>
+            output
+                .map((item) => Object.values(item)[0])
+                .find((proxy) => proxy.name === name);
+        const download = (output, name) =>
+            getProxy(output, name).transport.xhttp.extra.download_settings;
+
+        const internal = produceInternal('Egern', proxies);
+        const external = loadProducedYaml('Egern', proxies);
+
+        for (const output of [internal, external.proxies]) {
+            expect(output).to.have.length(5);
+            // 下行没写指纹时沿用上行的，跳过 CA 校验也仍校验指纹
+            expect(download(output, 'Pinned')).to.deep.equal({
+                address: 'upload.example.com',
+                port: 443,
+                path: '/down',
+                tls: true,
+                skip_tls_verify: true,
+                fingerprint_sha256: pin,
+            });
+            expect(download(output, 'Own Pin').fingerprint_sha256).to.equal(
+                ownPin,
+            );
+            // 解析时自动补出的 sni 不继承，下行用自己的地址
+            expect(download(output, 'No SNI')).to.deep.equal({
+                address: 'download.example.com',
+                port: 443,
+                tls: true,
+            });
+            // 写明的 servername 照常继承
+            expect(download(output, 'Explicit SNI').sni).to.equal(
+                'upload.example.com',
+            );
+            // 空 public-key 取消下行的 REALITY，short-id 随之作废
+            const cancelled = download(output, 'REALITY Cancelled');
+            expect(cancelled).to.deep.equal({
+                address: 'download.example.com',
+                port: 443,
+                tls: true,
+                sni: 'download.example.com',
+            });
+        }
+    });
+
+    it('inherits the node on Clash VMess XHTTP downloads as on VLESS', function () {
+        const proxies = ProxyUtils.parse(`proxies:
+  - name: VMess Split
+    type: vmess
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: upload-sni.example.com
+    network: xhttp
+    xhttp-opts:
+      path: /x
+      mode: stream-up
+      download-settings:
+        server: download.example.com
+        port: 8443
+`);
+        for (const output of [
+            produceInternal('Egern', proxies),
+            loadProducedYaml('Egern', proxies).proxies,
+        ]) {
+            // 与 Egern 自己导入 Clash 时相同：下行没写的 TLS、SNI、path 沿用节点本身的
+            expect(
+                output[0].vmess.transport.xhttp.extra.download_settings,
+            ).to.deep.equal({
+                address: 'download.example.com',
+                port: 8443,
+                path: '/x',
+                tls: true,
+                sni: 'upload-sni.example.com',
+            });
+        }
+    });
+
+    it('drops Egern XHTTP nodes whose REALITY has no public key', function () {
+        const key = 'ptjHQxBQxTJ9MWr2cd5qWIflBSACHOevTauCQwa_71U';
+        const extra = encodeURIComponent(
+            JSON.stringify({
+                downloadSettings: {
+                    address: 'download.example.com',
+                    port: 443,
+                    network: 'xhttp',
+                    security: 'reality',
+                    realitySettings: { shortId: '08' },
+                },
+            }),
+        );
+        const proxies = [
+            ...ProxyUtils.parse(`proxies:
+  - name: VMess Download Short ID Only
+    type: vmess
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: www.example.com
+    reality-opts: {public-key: ${key}}
+    network: xhttp
+    xhttp-opts:
+      mode: stream-up
+      download-settings:
+        server: download.example.com
+        reality-opts: {short-id: ab}
+  - name: Healthy
+    type: ss
+    server: ss.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+`),
+            ...ProxyUtils.parse(
+                `vmess://${UUID}@upload.example.com:443?type=xhttp&security=tls&sni=upload.example.com&mode=stream-up&encryption=auto&extra=${extra}#VMess%20Xray%20Download%20Without%20Key`,
+            ),
+        ];
+        expect(proxies).to.have.length(3);
+
+        // 当成普通 TLS 输出会被 REALITY 服务端转给伪装站点，与 Egern 自己导入时一样丢弃
+        for (const output of [
+            produceInternal('Egern', proxies),
+            loadProducedYaml('Egern', proxies).proxies,
+        ]) {
+            expect(
+                output.map((item) => Object.values(item)[0].name),
+            ).to.deep.equal(['Healthy']);
+        }
+    });
+
+    it('carries Surge Snell v6 options to Egern', function () {
+        const [snell] = ProxyUtils.parse(
+            'Snell v6 = snell, snell.example.com, 44046, psk=secret-psk-12345, version=6, mode=unshaped, udp-port=8443, udp-relay=true',
+        );
+        for (const output of [
+            produceInternal('Egern', snell),
+            loadProducedYaml('Egern', snell).proxies,
+        ]) {
+            expectSubset(output[0], {
+                snell: {
+                    version: 6,
+                    mode: 'unshaped',
+                    udp_relay: true,
+                    udp_port: 8443,
+                },
+            });
+        }
+    });
+
+    it('reads the scMinPostsIntervalMs Sub-Store parks for Egern', function () {
+        const link = (name, extra) =>
+            `vless://${UUID}@x.example.com:443?type=xhttp&security=tls&sni=x.example.com&path=%2Fx&extra=${encodeURIComponent(
+                JSON.stringify(extra),
+            )}#${encodeURIComponent(name)}`;
+        const proxies = ProxyUtils.parse(
+            [
+                link('Interval Minus One', { scMinPostsIntervalMs: -1 }),
+                link('Interval Range', { scMinPostsIntervalMs: '10-50' }),
+            ].join('\n'),
+        );
+
+        // Xray 的 scMinPostsIntervalMs 可以从 0 或负数起（-1 即不限速）。Sub-Store 的解析器把
+        // 这样的值留在 _extra_unsupported 里，与 Egern 自己导入时一样照用
+        for (const output of [
+            produceInternal('Egern', proxies),
+            loadProducedYaml('Egern', proxies).proxies,
+        ]) {
+            const xhttp = Object.fromEntries(
+                output.map(({ vless }) => [vless.name, vless.transport.xhttp]),
+            );
+            expect(xhttp['Interval Minus One'].extra).to.deep.equal({
+                sc_min_posts_interval_ms: -1,
+            });
+            expect(xhttp['Interval Range'].extra).to.deep.equal({
+                sc_min_posts_interval_ms: '10-50',
+            });
+        }
+    });
+
+    it('speaks h2c on Clash plaintext XHTTP nodes as mihomo does', function () {
+        const proxies = [
+            ...ProxyUtils.parse(`proxies:
+  - name: Plain Auto
+    type: vless
+    server: plain.example.com
+    port: 80
+    uuid: ${UUID}
+    network: xhttp
+    tls: false
+    xhttp-opts: {path: /x, mode: auto}
+  - name: Plain Split
+    type: vmess
+    server: plain.example.com
+    port: 80
+    uuid: ${UUID}
+    alterId: 0
+    cipher: auto
+    network: xhttp
+    alpn: [h2, http/1.1]
+    xhttp-opts:
+      path: /x
+      mode: packet-up
+      download-settings: {server: download.example.com, port: 8080}
+  - name: Plain HTTP/1.1
+    type: vless
+    server: plain.example.com
+    port: 80
+    uuid: ${UUID}
+    network: xhttp
+    alpn: [http/1.1]
+    xhttp-opts: {path: /x, mode: packet-up}
+  - name: TLS
+    type: vless
+    server: tls.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+    xhttp-opts: {path: /x, mode: auto}
+`),
+            ...ProxyUtils.parse(
+                `vless://${UUID}@plain.example.com:80?type=xhttp&security=none&path=%2Fx&mode=auto#Plain%20Link`,
+            ),
+        ];
+        const getXhttp = (output, name) =>
+            Object.values(
+                output.find((item) => Object.values(item)[0].name === name),
+            )[0].transport.xhttp;
+
+        for (const output of [
+            produceInternal('Egern', proxies),
+            loadProducedYaml('Egern', proxies).proxies,
+        ]) {
+            // mihomo 与 Egern 自己导入 Clash 时，明文只有 alpn 恰为 http/1.1 才走 HTTP/1.1，
+            // 其余走 h2c，下行也是
+            expect(getXhttp(output, 'Plain Auto').alpn).to.equal('h2');
+            const split = getXhttp(output, 'Plain Split');
+            expect(split.alpn).to.equal('h2');
+            expect(split.extra.download_settings).to.deep.equal({
+                address: 'download.example.com',
+                port: 8080,
+                path: '/x',
+                tls: false,
+                alpn: 'h2',
+            });
+            expect(getXhttp(output, 'Plain HTTP/1.1').alpn).to.equal(
+                'http/1.1',
+            );
+            // TLS 下 HTTP/2 本是缺省；分享链接按 Xray，明文缺省 HTTP/1.1
+            expect(getXhttp(output, 'TLS')).to.not.have.property('alpn');
+            expect(getXhttp(output, 'Plain Link')).to.not.have.property('alpn');
         }
     });
 
@@ -3966,6 +5223,60 @@ describe('Proxy structured producers', function () {
         expect(errors).to.have.length(0);
     });
 
+    it('distinguishes sing-box SSH private key content from paths', function () {
+        const privateKey =
+            '-----BEGIN OPENSSH PRIVATE KEY-----\ntest-key-data\n-----END OPENSSH PRIVATE KEY-----';
+        const encryptedKey =
+            '-----BEGIN ENCRYPTED PRIVATE KEY-----\ntest-key-data\n-----END ENCRYPTED PRIVATE KEY-----';
+        for (const [options, expected] of [
+            [{ 'private-key': privateKey }, { private_key: privateKey }],
+            [{ 'private-key': encryptedKey }, { private_key: encryptedKey }],
+            [{ 'private-key': './id_rsa' }, { private_key_path: './id_rsa' }],
+            [
+                { 'private-key': '/keys/id_ed25519' },
+                { private_key_path: '/keys/id_ed25519' },
+            ],
+            [{ privateKey }, { private_key: privateKey }],
+            [{ privateKey: './id_rsa' }, { private_key_path: './id_rsa' }],
+            [
+                { 'private-key': privateKey, privateKey: './id_rsa' },
+                { private_key: privateKey },
+            ],
+            [
+                { 'private-key': './id_rsa', privateKey },
+                { private_key_path: './id_rsa' },
+            ],
+            [
+                { 'private-key': '', privateKey: './id_rsa' },
+                { private_key_path: './id_rsa' },
+            ],
+            [{ 'private-key': '' }, {}],
+            [{}, {}],
+        ]) {
+            const output = loadProducedJson('sing-box', {
+                type: 'ssh',
+                name: 'SSH',
+                server: 'ssh.example.com',
+                port: 22,
+                username: 'user',
+                'private-key-passphrase': 'test-passphrase',
+                ...options,
+            });
+
+            expect(output.outbounds).to.deep.equal([
+                {
+                    type: 'ssh',
+                    tag: 'SSH',
+                    server: 'ssh.example.com',
+                    server_port: 22,
+                    user: 'user',
+                    private_key_passphrase: 'test-passphrase',
+                    ...expected,
+                },
+            ]);
+        }
+    });
+
     it('preserves supported HTTP root headers for sing-box and JSON outputs', function () {
         const buildProxy = (name) => ({
             type: 'http',
@@ -4328,6 +5639,13 @@ describe('Proxy structured producers', function () {
                 name: 'Sing-box WG Explicit CIDR',
                 server: 'wg-explicit.example.com',
                 port: 51820,
+                system: true,
+                _name: 'wg-test',
+                _listen_port: '51821',
+                _on_demand: true,
+                _udp_mapping: 'address_dependent',
+                _udp_filtering: 'address_and_port_dependent',
+                _udp_nat_max: '8192',
                 'private-key': 'private-key-1',
                 'public-key': 'public-key-1',
                 ip: '10.0.0.2',
@@ -4356,11 +5674,182 @@ describe('Proxy structured producers', function () {
 
         expectSubset(explicit, {
             type: 'wireguard',
+            tag: 'Sing-box WG Explicit CIDR',
+            system: true,
+            name: 'wg-test',
+            listen_port: 51821,
+            on_demand: true,
+            udp_mapping: 'address_dependent',
+            udp_filtering: 'address_and_port_dependent',
+            udp_nat_max: 8192,
             address: ['10.0.0.2/24', 'fd00::2/64'],
         });
         expectSubset(defaults, {
             type: 'wireguard',
             address: ['10.0.0.3/32', 'fd00::3/128'],
+        });
+        expect(defaults).to.not.have.any.keys(
+            'name',
+            'listen_port',
+            'on_demand',
+            'udp_mapping',
+            'udp_filtering',
+            'udp_nat_max',
+        );
+    });
+
+    it('keeps top-level WireGuard allowed-ips in sing-box peers', function () {
+        const output = loadProducedJson('sing-box', [
+            {
+                type: 'wireguard',
+                name: 'Sing-box WG Short Allowed IPs',
+                server: 'wg-short.example.com',
+                port: 51820,
+                'private-key': 'private-key-1',
+                'public-key': 'public-key-1',
+                ip: '10.0.0.2',
+                'allowed-ips': ['10.0.0.0/24'],
+            },
+            {
+                type: 'wireguard',
+                name: 'Sing-box WG String Allowed IPs',
+                server: 'wg-string.example.com',
+                port: 51820,
+                'private-key': 'private-key-2',
+                'public-key': 'public-key-2',
+                ip: '10.0.0.3',
+                'allowed-ips': '10.0.0.0/24, 192.168.1.0/24',
+            },
+            {
+                type: 'wireguard',
+                name: 'Sing-box WG Peer Allowed IPs',
+                server: 'wg-peer.example.com',
+                port: 51820,
+                'private-key': 'private-key-3',
+                ip: '10.0.0.4',
+                'allowed-ips': ['10.0.0.0/24'],
+                peers: [
+                    {
+                        server: 'wg-peer.example.com',
+                        port: 51820,
+                        'public-key': 'public-key-3',
+                        'allowed-ips': ['172.16.0.0/16'],
+                    },
+                ],
+            },
+        ]);
+
+        const byTag = (tag) =>
+            output.endpoints.find((endpoint) => endpoint.tag === tag);
+
+        expect(
+            byTag('Sing-box WG Short Allowed IPs').peers[0].allowed_ips,
+        ).to.deep.equal(['10.0.0.0/24']);
+        expect(
+            byTag('Sing-box WG String Allowed IPs').peers[0].allowed_ips,
+        ).to.deep.equal(['10.0.0.0/24', '192.168.1.0/24']);
+        expect(
+            byTag('Sing-box WG Peer Allowed IPs').peers[0].allowed_ips,
+        ).to.deep.equal(['172.16.0.0/16']);
+    });
+
+    it('exports Mihomo WARP MASQUE to sing-box endpoints only when opted in', function () {
+        const [h3, entry] = ProxyUtils.parse(`proxies:
+  - name: WARP H3
+    type: masque
+    server: 192.0.2.1
+    port: "443"
+    ip: 172.16.0.2
+    ipv6: fd00::2/64
+    private-key: test-private-key
+    public-key: test-public-key
+    skip-cert-verify: "false"
+    sni: warp.example.com
+    name-cert-verify: ignored.example.com
+    uri: https://edge.example.com:443/a%2Fb?k=1&k=2
+    mtu: "1280"
+    congestion-controller: bbr_meta_v2
+    ip-stack:
+      mode: mips
+      congestion-controller: cubic
+    dialer-proxy: Entry
+    tfo: true
+  - name: Entry
+    type: socks5
+    server: entry.example.com
+    port: 1080`);
+        const h2 = {
+            ...h3,
+            name: 'WARP H2',
+            network: 'h2',
+            ip: '172.16.0.3/24',
+            ipv6: undefined,
+            uri: 'https://[2001:db8::1]:8443/ignored?a=b',
+            'skip-cert-verify': true,
+        };
+        const proxies = [
+            h3,
+            h2,
+            { ...h3, name: 'WARP L4', network: 'h3-l4proxy' },
+            { ...h3, name: 'WARP Missing Pin', 'public-key': undefined },
+            { ...h3, name: 'Surge MASQUE', type: 'masque-surge' },
+            entry,
+        ];
+
+        for (const opts of [{}, { 'include-unsupported-proxy': false }]) {
+            const output = loadProducedJson('sing-box', proxies, opts);
+            expect(output.endpoints).to.be.empty;
+            expect(output.outbounds.map(({ tag }) => tag)).to.deep.equal([
+                'Entry',
+            ]);
+        }
+
+        const opts = { 'include-unsupported-proxy': true };
+        const { outbounds, endpoints } = loadProducedJson(
+            'sing-box',
+            proxies,
+            opts,
+        );
+        expect(outbounds.map(({ tag }) => tag)).to.deep.equal(['Entry']);
+        expect(endpoints).to.have.length(2);
+        expect(endpoints[0]).to.deep.equal({
+            type: 'masque-client',
+            tag: 'WARP H3',
+            server: '192.0.2.1',
+            server_port: 443,
+            address: ['172.16.0.2/32', 'fd00::2/64'],
+            mtu: 1280,
+            warp: {
+                enabled: true,
+                private_key: 'test-private-key',
+                peer_public_key: 'test-public-key',
+            },
+            tls: {
+                enabled: true,
+                server_name: 'warp.example.com',
+                insecure: false,
+            },
+            headers: { Host: 'edge.example.com:443' },
+            path: '/a%2Fb?k=1&k=2',
+            h3_congestion_control: 'bbr',
+            tcp_congestion_control: 'cubic',
+            detour: 'Entry',
+            tcp_fast_open: true,
+        });
+        expectSubset(endpoints[1], {
+            ...endpoints[0],
+            tag: 'WARP H2',
+            version: 2,
+            address: ['172.16.0.3/24'],
+            warp: { enabled: true, private_key: 'test-private-key' },
+            tls: {
+                enabled: true,
+                server_name: 'warp.example.com',
+                insecure: true,
+            },
+            headers: { Host: '[2001:db8::1]:8443' },
+            path: undefined,
+            h3_congestion_control: undefined,
         });
     });
 
@@ -4368,6 +5857,9 @@ describe('Proxy structured producers', function () {
         const output = loadProducedJson('sing-box', {
             type: 'tailscale',
             name: 'Mihomo TS',
+            _listen_port: '41641',
+            _taildrop_directory: './taildrop',
+            _on_demand: true,
             'state-dir': './mihomo-ts',
             'auth-key': 'tskey-auth-test',
             'control-url': 'https://headscale.example.com',
@@ -4387,6 +5879,9 @@ describe('Proxy structured producers', function () {
 
         expectSubset(mihomo, {
             type: 'tailscale',
+            listen_port: 41641,
+            taildrop_directory: './taildrop',
+            on_demand: true,
             state_directory: './mihomo-ts',
             auth_key: 'tskey-auth-test',
             control_url: 'https://headscale.example.com',
@@ -4399,6 +5894,100 @@ describe('Proxy structured producers', function () {
             udp_timeout: '30s',
         });
         expect(mihomo).to.not.have.property('udp');
+    });
+
+    it('preserves false and zero in sing-box endpoint options without leaking protocol fields', function () {
+        const { endpoints } = loadProducedJson(
+            'sing-box',
+            ['wireguard', 'tailscale'].map((type) => ({
+                type,
+                name: type,
+                server: 'wg.example.com',
+                port: 51820,
+                ip: '10.0.0.2',
+                'private-key': 'private-key',
+                'public-key': 'public-key',
+                _name: 'wg-test',
+                _listen_port: 0,
+                _on_demand: false,
+                _udp_mapping: 'endpoint_independent',
+                _udp_filtering: 'endpoint_independent',
+                _udp_nat_max: 0,
+                _taildrop_directory: './taildrop',
+            })),
+        );
+
+        expect(endpoints).to.have.length(2);
+        for (const endpoint of endpoints) {
+            expectSubset(endpoint, { listen_port: 0, on_demand: false });
+            expect(
+                Object.keys(endpoint).some((key) => key.startsWith('_')),
+            ).to.equal(false);
+        }
+        expectSubset(endpoints[0], {
+            name: 'wg-test',
+            udp_mapping: 'endpoint_independent',
+            udp_filtering: 'endpoint_independent',
+            udp_nat_max: 0,
+        });
+        expect(endpoints[0]).to.not.have.property('taildrop_directory');
+        expect(endpoints[1].taildrop_directory).to.equal('./taildrop');
+        expect(endpoints[1]).to.not.have.any.keys(
+            'name',
+            'udp_mapping',
+            'udp_filtering',
+            'udp_nat_max',
+        );
+    });
+
+    it('validates optional sing-box endpoint values and integer bounds', function () {
+        for (const [value, listenPort, udpNatMax] of [
+            [undefined, undefined, undefined],
+            [null, undefined, undefined],
+            ['0', 0, 0],
+            [65535, 65535, 65535],
+            [65536, undefined, 65536],
+            ['4294967295', undefined, 4294967295],
+            [4294967296, undefined, undefined],
+            [-1, undefined, undefined],
+            [1.5, undefined, undefined],
+            ['51820x', undefined, undefined],
+            [true, undefined, undefined],
+        ]) {
+            const { endpoints } = loadProducedJson(
+                'sing-box',
+                ['wireguard', 'tailscale'].map((type) => ({
+                    type,
+                    name: type,
+                    server: 'wg.example.com',
+                    port: 51820,
+                    ip: '10.0.0.2',
+                    'private-key': 'private-key',
+                    'public-key': 'public-key',
+                    _listen_port: value,
+                    _udp_nat_max: value,
+                    _on_demand: 'false',
+                    _name: 123,
+                    _taildrop_directory: true,
+                    _udp_mapping: 'invalid',
+                    _udp_filtering: 'invalid',
+                })),
+            );
+
+            expect(endpoints).to.have.length(2);
+            for (const endpoint of endpoints) {
+                expect(endpoint.listen_port).to.equal(listenPort);
+                expect(endpoint).to.not.have.any.keys(
+                    'on_demand',
+                    'name',
+                    'taildrop_directory',
+                    'udp_mapping',
+                    'udp_filtering',
+                );
+            }
+            expect(endpoints[0].udp_nat_max).to.equal(udpNatMax);
+            expect(endpoints[1]).to.not.have.property('udp_nat_max');
+        }
     });
 
     it('does not mix Tailscale control_http_client with legacy sing-box dialer fields', function () {
@@ -4598,68 +6187,329 @@ describe('Proxy structured producers', function () {
         });
     });
 
-    it('warns about the dropped certificate fingerprint for sing-box', function () {
+    it('converts certificate fingerprints to Base64 for sing-box TLS outbounds', function () {
         const fingerprint =
             'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
-        const publicKeySha256 = '428F7quaQJvBhEr5TclcjPpsl1ryyNQo7oLBGhhC3UU=';
+        const sha256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+        const colonFingerprint = fingerprint.match(/.{2}/g).join(':');
+        const proxies = [
+            'http',
+            'vmess',
+            'vless',
+            'trojan',
+            'naive',
+            'hysteria',
+            'hysteria2',
+            'tuic',
+            'anytls',
+        ].map((type, index) => ({
+            type,
+            name: `${type} Pinned`,
+            server: 'proxy.example.com',
+            port: 443,
+            password: 'secret',
+            uuid: UUID,
+            cipher: 'auto',
+            alterId: 0,
+            tls: true,
+            'tls-fingerprint': [
+                fingerprint,
+                fingerprint.toUpperCase(),
+                `  ${colonFingerprint.toUpperCase()}  `,
+            ][index % 3],
+        }));
+        proxies.push({
+            type: 'ss',
+            name: 'ShadowTLS Pinned',
+            server: 'ss.example.com',
+            port: 443,
+            cipher: 'aes-128-gcm',
+            password: 'secret',
+            plugin: 'shadow-tls',
+            'plugin-opts': {
+                host: 'mask.example.com',
+                password: 'shadow-secret',
+                version: 3,
+            },
+            fingerprint: colonFingerprint,
+        });
         const { result, warnings } = captureWarns(() =>
-            produceInternal('sing-box', [
-                {
-                    type: 'trojan',
-                    name: 'Trojan Pinned',
-                    server: 'trojan.example.com',
-                    port: 443,
-                    password: 'secret',
-                    tls: true,
-                    'tls-fingerprint': fingerprint,
+            produceInternal('sing-box', proxies),
+        );
+
+        expect(warnings).to.be.empty;
+        for (const output of [
+            result,
+            loadProducedJson('sing-box', proxies).outbounds,
+        ]) {
+            expect(output).to.have.length(proxies.length + 1);
+            for (const outbound of output) {
+                if (outbound.type === 'shadowsocks') continue;
+                expect(outbound.tls.certificate_sha256).to.deep.equal([sha256]);
+                expect(outbound.tls).to.not.have.property(
+                    'certificate_public_key_sha256',
+                );
+            }
+        }
+    });
+
+    it('prefers explicit certificate hashes and preserves existing TLS verification for sing-box', function () {
+        const sha256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+        const proxy = {
+            type: 'vless',
+            name: 'VLESS Pinned',
+            server: 'vless.example.com',
+            port: 443,
+            uuid: UUID,
+            tls: true,
+            'tls-fingerprint': 'invalid',
+        };
+
+        for (const override of [
+            [sha256],
+            [sha256, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='],
+            sha256,
+            [],
+        ]) {
+            const output = loadProducedJson('sing-box', {
+                ...proxy,
+                _certificate_sha256: override,
+            });
+            expect(output.outbounds).to.have.length(1);
+            expect(output.outbounds[0].tls.certificate_sha256).to.deep.equal(
+                override,
+            );
+        }
+
+        for (const options of [
+            { _certificate: ['certificate'] },
+            { _certificate_path: 'certificate.pem' },
+            { _certificate_public_key_sha256: [sha256] },
+            { 'reality-opts': { 'public-key': 'pubkey', 'short-id': '08' } },
+            { tls: false },
+        ]) {
+            const [output] = produceInternal('sing-box', {
+                ...proxy,
+                ...options,
+            });
+            expect(output).to.be.an('object');
+            expect(output.tls || {}).to.not.have.property('certificate_sha256');
+        }
+    });
+
+    it('shares certificate settings and empty-array handling between sing-box TLS and ShadowTLS', function () {
+        const sha256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+        const base = {
+            name: 'Shared Certificate Settings',
+            server: 'proxy.example.com',
+            port: 443,
+            password: 'secret',
+            'skip-cert-verify': true,
+            'tls-fingerprint':
+                'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        };
+        for (const protocol of [
+            { type: 'trojan' },
+            {
+                type: 'ss',
+                cipher: 'aes-128-gcm',
+                plugin: 'shadow-tls',
+                'plugin-opts': {
+                    host: 'mask.example.com',
+                    password: 'shadow-secret',
+                    version: 3,
                 },
+            },
+        ]) {
+            for (const [options, expected] of [
+                [
+                    { _certificate: [] },
+                    { certificate: [], certificate_sha256: [sha256] },
+                ],
+                [
+                    { _certificate_public_key_sha256: [] },
+                    {
+                        certificate_public_key_sha256: [],
+                        certificate_sha256: [sha256],
+                    },
+                ],
+                [{ ca: 'ca.pem' }, { certificate_path: 'ca.pem' }],
+                [{ ca_str: 'certificate' }, { certificate: ['certificate'] }],
+                [{ 'ca-str': 'certificate' }, { certificate: ['certificate'] }],
+                [
+                    { _certificate: ['certificate'] },
+                    { certificate: ['certificate'] },
+                ],
+                [
+                    { _certificate_path: 'ca.pem' },
+                    { certificate_path: 'ca.pem' },
+                ],
+                [
+                    { _certificate_public_key_sha256: [sha256] },
+                    { certificate_public_key_sha256: [sha256] },
+                ],
+                [
+                    {
+                        'ca-str': 'default certificate',
+                        _certificate: ['override certificate'],
+                    },
+                    { certificate: ['override certificate'] },
+                ],
+                [
+                    { ca: 'default.pem', _certificate_path: 'override.pem' },
+                    { certificate_path: 'override.pem' },
+                ],
+                [{ _certificate_sha256: [] }, { certificate_sha256: [] }],
+                [
+                    {
+                        _certificate_sha256:
+                            'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+                    },
+                    {
+                        certificate_sha256:
+                            'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+                    },
+                ],
+                [
+                    {
+                        _certificate_sha256: [sha256],
+                        _certificate_public_key_sha256: [sha256],
+                    },
+                    {
+                        certificate_sha256: [sha256],
+                        certificate_public_key_sha256: [sha256],
+                    },
+                ],
+            ]) {
+                const { outbounds } = loadProducedJson('sing-box', {
+                    ...base,
+                    ...protocol,
+                    ...options,
+                });
+                expect(outbounds).to.have.length(
+                    protocol.type === 'ss' ? 2 : 1,
+                );
+                const tls = outbounds[outbounds.length - 1].tls;
+                expectSubset(tls, { insecure: true, ...expected });
+                if (expected.certificate_sha256 === undefined) {
+                    expect(tls).to.not.have.property('certificate_sha256');
+                }
+            }
+        }
+    });
+
+    it('omits certificate hashes ignored by sing-box Reality and warns about manual pins', function () {
+        const sha256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+        for (const [options, warningCount] of [
+            [{ _certificate_sha256: [sha256] }, 1],
+            [{ _certificate_public_key_sha256: [sha256] }, 1],
+            [
                 {
-                    type: 'hysteria2',
-                    name: 'Hysteria2 Public Key Pinned',
-                    server: 'hy2.example.com',
-                    port: 443,
-                    password: 'secret',
-                    'tls-fingerprint': fingerprint,
-                    _certificate_public_key_sha256: [publicKeySha256],
+                    _certificate_sha256: sha256,
+                    _certificate_public_key_sha256: [sha256],
                 },
-                {
+                1,
+            ],
+            [
+                { _certificate_sha256: [], _certificate_public_key_sha256: [] },
+                0,
+            ],
+        ]) {
+            const { result, warnings } = captureWarns(() =>
+                loadProducedJson('sing-box', {
                     type: 'vless',
-                    name: 'VLESS Reality Pinned',
+                    name: 'Reality Manual Pin',
                     server: 'vless.example.com',
                     port: 443,
                     uuid: UUID,
                     tls: true,
-                    'tls-fingerprint': fingerprint,
+                    'tls-fingerprint': 'invalid',
                     'reality-opts': {
                         'public-key': 'pubkey',
                         'short-id': '08',
                     },
-                },
-            ]),
+                    ...options,
+                }),
+            );
+            expect(result.outbounds).to.have.length(1);
+            expect(result.outbounds[0].tls.reality.enabled).to.equal(true);
+            expect(result.outbounds[0].tls).to.not.have.property(
+                'certificate_sha256',
+            );
+            expect(result.outbounds[0].tls).to.not.have.property(
+                'certificate_public_key_sha256',
+            );
+            expect(warnings).to.have.length(warningCount);
+            if (warningCount)
+                expect(warnings[0]).to.include('ignored by Reality');
+        }
+    });
+
+    it('filters conflicting CA and certificate hashes for sing-box TLS and ShadowTLS', function () {
+        const sha256 = '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+        for (const type of ['trojan', 'ss']) {
+            for (const certificate of [
+                { _certificate: ['certificate'] },
+                { _certificate_path: 'ca.pem' },
+            ]) {
+                for (const hash of [
+                    { _certificate_sha256: [sha256] },
+                    { _certificate_public_key_sha256: [sha256] },
+                ]) {
+                    const { result, errors } = captureErrors(() =>
+                        loadProducedJson('sing-box', {
+                            type,
+                            name: 'Conflicting Certificate Settings',
+                            server: 'proxy.example.com',
+                            port: 443,
+                            password: 'secret',
+                            cipher: 'aes-128-gcm',
+                            ...(type === 'ss'
+                                ? {
+                                      plugin: 'shadow-tls',
+                                      'plugin-opts': {
+                                          host: 'mask.example.com',
+                                          password: 'shadow-secret',
+                                          version: 3,
+                                      },
+                                  }
+                                : {}),
+                            ...certificate,
+                            ...hash,
+                        }),
+                    );
+                    expect(result.outbounds).to.be.empty;
+                    expect(errors).to.have.length(1);
+                    expect(errors[0]).to.include(
+                        'conflicts with certificate or certificate_path',
+                    );
+                }
+            }
+        }
+    });
+
+    it('filters invalid certificate fingerprints instead of exporting unpinned sing-box proxies', function () {
+        const invalid = ['a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), '   '];
+        const { result, errors } = captureErrors(() =>
+            produceInternal(
+                'sing-box',
+                invalid.map((fingerprint, index) => ({
+                    type: 'trojan',
+                    name: `Invalid Fingerprint ${index}`,
+                    server: 'trojan.example.com',
+                    port: 443,
+                    password: 'secret',
+                    'skip-cert-verify': true,
+                    'tls-fingerprint': fingerprint,
+                })),
+            ),
         );
 
-        expect(warnings).to.have.length(1);
-        expect(warnings[0]).to.include('Trojan Pinned');
-        expect(warnings[0]).to.include('_certificate_public_key_sha256');
-        expect(result[0].tls).to.not.have.property(
-            'certificate_public_key_sha256',
-        );
-        expectSubset(result[1], {
-            tls: {
-                enabled: true,
-                certificate_public_key_sha256: [publicKeySha256],
-            },
-        });
-        expectSubset(result[2], {
-            tls: {
-                enabled: true,
-                reality: {
-                    enabled: true,
-                    public_key: 'pubkey',
-                    short_id: '08',
-                },
-            },
-        });
+        expect(result).to.be.empty;
+        expect(errors).to.have.length(invalid.length);
+        for (const error of errors) {
+            expect(error).to.include('invalid SHA-256 certificate fingerprint');
+        }
     });
 
     it('emits WireGuard interface CIDR suffixes for Egern exports', function () {
@@ -5733,6 +7583,80 @@ describe('Proxy structured producers', function () {
         expectSubset(external[0], {
             type: 'http',
             name: 'JSON HTTP',
+        });
+    });
+
+    for (const [description, reality] of [
+        ['Reality inheritance', {}],
+        [
+            'an explicit empty Reality public key',
+            { 'reality-opts': { 'public-key': '' } },
+        ],
+        [
+            'an explicit Reality public key',
+            {
+                'reality-opts': {
+                    'public-key': 'download-pubkey',
+                    'short-id': 'cd',
+                },
+            },
+        ],
+    ]) {
+        it(`preserves ${description} for the download in Mihomo XHTTP YAML`, function () {
+            const downloadSettings = {
+                server: 'download.example.com',
+                port: 8443,
+                tls: true,
+                path: '/download',
+                ...reality,
+            };
+            const parsed = ProxyUtils.parse(`proxies:
+  - name: XHTTP Reality
+    type: vless
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+    reality-opts: {public-key: upload-pubkey, short-id: ab}
+    xhttp-opts:
+      path: /xhttp
+      mode: stream-up
+      download-settings: ${JSON.stringify(downloadSettings)}
+`);
+            const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+            expect(proxies).to.have.length(1);
+            expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal(
+                downloadSettings,
+            );
+            expect(proxies[0]).to.not.have.property('_mihomo_xhttp_download');
+        });
+    }
+
+    it('disables inherited Reality in Mihomo when a VLESS XHTTP URI specifies download TLS', function () {
+        const extra = encodeURIComponent(
+            JSON.stringify({
+                downloadSettings: {
+                    address: 'download.example.com',
+                    port: 8443,
+                    security: 'tls',
+                    xhttpSettings: { path: '/download' },
+                },
+            }),
+        );
+        const parsed = ProxyUtils.parse(
+            `vless://${UUID}@upload.example.com:443?type=xhttp&mode=stream-up&security=reality&pbk=upload-pubkey&sid=ab&extra=${extra}#XHTTP%20Reality`,
+        );
+        const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+        expect(proxies).to.have.length(1);
+        expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal({
+            server: 'download.example.com',
+            port: 8443,
+            tls: true,
+            path: '/download',
+            'reality-opts': { 'public-key': '' },
         });
     });
 

@@ -26,6 +26,8 @@ import PROXY_PROCESSORS, {
 import PROXY_PREPROCESSORS from './preprocessors';
 import PROXY_PRODUCERS from './producers';
 import PROXY_PARSERS from './parsers';
+import { LOON_TROJAN_GRPC_H2C } from './loon-grpc';
+import { getNaiveProtocol } from './naive';
 import $ from '@/core/app';
 import { FILES_KEY, MODULES_KEY } from '@/constants';
 import { findByName } from '@/utils/database';
@@ -36,6 +38,8 @@ import Gist from '@/utils/gist';
 import {
     isShadowsocksOverTls,
     normalizeWireGuardInterface,
+    parseUdpFlag,
+    supportsTrustTunnelClientRandomOptions,
 } from './producers/utils';
 import { doh } from '@/utils/dns';
 import JSON5 from 'json5';
@@ -51,9 +55,10 @@ const ageUtils = {
 function preprocess(raw) {
     for (const processor of PROXY_PREPROCESSORS) {
         try {
-            if (processor.test(raw)) {
+            const match = processor.test(raw);
+            if (match) {
                 $.info(`Pre-processor [${processor.name}] activated`);
-                return processor.parse(raw);
+                return processor.parse(raw, false, match);
             }
         } catch (e) {
             $.error(`Parser [${processor.name}] failed\n Reason: ${e}`);
@@ -67,6 +72,11 @@ function parse(raw) {
     // parse
     const lines = raw.split('\n');
     const proxies = [];
+    const appendParsed = (parsed) => {
+        for (const proxy of Array.isArray(parsed) ? parsed : [parsed]) {
+            proxies.push(lastParse(proxy));
+        }
+    };
     let lastParser;
 
     for (let line of lines) {
@@ -78,7 +88,7 @@ function parse(raw) {
         if (lastParser) {
             const [proxy, error] = tryParse(lastParser, line);
             if (!error) {
-                proxies.push(lastParse(proxy));
+                appendParsed(proxy);
                 success = true;
             }
         }
@@ -88,7 +98,7 @@ function parse(raw) {
             for (const parser of PROXY_PARSERS) {
                 const [proxy, error] = tryParse(parser, line);
                 if (!error) {
-                    proxies.push(lastParse(proxy));
+                    appendParsed(proxy);
                     lastParser = parser;
                     success = true;
                     $.info(`${parser.name} is activated`);
@@ -421,6 +431,13 @@ function normalizeResponse(response = {}) {
     return normalized;
 }
 
+function sanitizeSurgeProxyName(name) {
+    return name
+        .replace(/[=,]/g, '')
+        .replace(/(^|\s)(?:[#;]|\/\/)+/g, '$1')
+        .trim();
+}
+
 function produce(proxies, targetPlatform, type, opts = {}) {
     const producer = PROXY_PRODUCERS[targetPlatform];
     if (!producer) {
@@ -428,9 +445,16 @@ function produce(proxies, targetPlatform, type, opts = {}) {
     }
 
     const normalizedTarget = String(targetPlatform).toLowerCase();
+    const isStashTarget = normalizedTarget === 'stash';
+    const isSurgeStyleTarget = ['surge', 'surgemac', 'surfboard'].includes(
+        normalizedTarget,
+    );
 
     // filter unsupported proxies
     proxies = proxies.filter((proxy) => {
+        if (!supportsTrustTunnelClientRandomOptions(proxy, targetPlatform)) {
+            return false;
+        }
         const includeUnsupportedProxy = opts['include-unsupported-proxy'];
 
         // 检查代理是否支持目标平台
@@ -536,14 +560,23 @@ function produce(proxies, targetPlatform, type, opts = {}) {
     });
 
     proxies = proxies.map((proxy) => {
+        // Preserve the source options when scripts export the same Naive node twice.
+        if (proxy.type === 'naive') proxy = { ...proxy };
         proxy._resolved = proxy.resolved;
 
+        if (isSurgeStyleTarget && typeof proxy.name === 'string') {
+            proxy.name = sanitizeSurgeProxyName(proxy.name);
+        }
         if (!isNotBlank(proxy.name)) {
             proxy.name = `${proxy.type} ${proxy.server}:${proxy.port}`;
         }
         if (proxy['disable-sni']) {
             if (
-                ['surge', 'surgemac', 'shadowrocket'].includes(normalizedTarget)
+                ['surge', 'surgemac', 'shadowrocket'].includes(
+                    normalizedTarget,
+                ) ||
+                (normalizedTarget === 'surfboard' &&
+                    ['h2-connect', 'vless'].includes(proxy.type))
             ) {
                 proxy.sni = 'off';
             } else if (
@@ -572,7 +605,9 @@ function produce(proxies, targetPlatform, type, opts = {}) {
                 proxy.ports = proxy.ports.replace(/\//g, ',');
             }
             if (!proxy.port) {
-                proxy.port = getRandomPort(proxy.ports);
+                const allPorts =
+                    isStashTarget && ['*', 'all'].includes(proxy.ports);
+                proxy.port = getRandomPort(allPorts ? '1-65535' : proxy.ports);
             }
         }
         if (proxy.type === 'wireguard') {
@@ -600,7 +635,10 @@ function produce(proxies, targetPlatform, type, opts = {}) {
             list.push(
                 SurgeMac_Producer().produce(
                     {
-                        name: opts._merged.name,
+                        name:
+                            sanitizeSurgeProxyName(
+                                String(opts._merged.name ?? ''),
+                            ) || 'mihomo merged',
                         type: 'external',
                         udp: true,
                         exec: opts._merged.exec,
@@ -658,7 +696,11 @@ function supportsRootProxyHeaders(proxy, targetPlatform) {
         return ['http', 'h2-connect', 'trusttunnel'].includes(proxy.type);
     }
 
-    if (normalizedTarget === 'egern') {
+    if (normalizedTarget === 'surfboard') {
+        return proxy.type === 'h2-connect';
+    }
+
+    if (['egern', 'stash'].includes(normalizedTarget)) {
         return proxy.type === 'http';
     }
 
@@ -781,9 +823,30 @@ function lastParse(proxy) {
         }
         normalizeOpts(proxy[normalizedKey]);
     }
-    proxy.udp = ![false, 0, '0', 'false', 'off'].includes(
-        typeof proxy.udp === 'string' ? proxy.udp.toLowerCase() : proxy.udp,
-    );
+    const inferLoonRealityMlkem = (endpoint) => {
+        const realityOpts = endpoint?.['reality-opts'];
+        if (
+            isNotBlank(realityOpts?.['public-key']) &&
+            !hasOwn(realityOpts, 'support-x25519mlkem768') &&
+            ['safari-ios-26', 'chrome147'].includes(
+                `${endpoint._loon_tls_profile || ''}`.trim(),
+            )
+        ) {
+            realityOpts['support-x25519mlkem768'] = true;
+        }
+    };
+    inferLoonRealityMlkem(proxy);
+    if (proxy.network === 'xhttp') {
+        inferLoonRealityMlkem(proxy['xhttp-opts']?.['download-settings']);
+    }
+    // CONNECT-UDP and NaiveProxy UDP over TCP are opt-in.
+    if (proxy.type === 'naive') {
+        if (proxy.udp != null) proxy.udp = parseUdpFlag(proxy.udp);
+    } else if (proxy.type !== 'h2-connect' || proxy.udp != null) {
+        proxy.udp = ![false, 0, '0', 'false', 'off'].includes(
+            typeof proxy.udp === 'string' ? proxy.udp.toLowerCase() : proxy.udp,
+        );
+    }
     if (typeof proxy.cipher === 'string') {
         proxy.cipher = proxy.cipher.toLowerCase();
     }
@@ -861,12 +924,8 @@ function lastParse(proxy) {
         !proxy.plugin
     ) {
         proxy.plugin = 'shadow-tls';
-        proxy['plugin-opts'] = {
-            host: proxy['obfs-opts'].host,
-            password: proxy['obfs-opts'].password,
-            version: proxy['obfs-opts'].version,
-            alpn: proxy['obfs-opts'].alpn,
-        };
+        proxy['plugin-opts'] = { ...proxy['obfs-opts'] };
+        delete proxy['plugin-opts'].mode;
         delete proxy['obfs-opts'];
     }
     if (proxy.plugin === 'shadow-tls' && proxy['plugin-opts']) {
@@ -956,7 +1015,9 @@ function lastParse(proxy) {
             proxy['packet-encoding'] = 'packetaddr';
         }
     }
-    if (
+    if (proxy.type === 'naive') {
+        proxy.tls = getNaiveProtocol(proxy) !== 'http';
+    } else if (
         [
             'trojan',
             'tuic',
@@ -966,12 +1027,12 @@ function lastParse(proxy) {
             'anytls',
             'trusttunnel',
             'h2-connect',
-            'naive',
             'masque',
             'shadowquic',
         ].includes(proxy.type)
     ) {
-        proxy.tls = true;
+        proxy.tls = !proxy[LOON_TROJAN_GRPC_H2C];
+        delete proxy[LOON_TROJAN_GRPC_H2C];
     }
     if (proxy.network) {
         let transportHost = proxy[`${proxy.network}-opts`]?.headers?.Host;
@@ -1048,10 +1109,15 @@ function lastParse(proxy) {
         if (!proxy.sni && !isIP(proxy.server)) {
             proxy.sni = proxy.server;
         }
+        // mihomo 写法的 XHTTP 下行 (download-settings) 只继承节点上写明的 servername,
+        // 记下这里自动补的 sni, 输出下行时不把它当成写明的
+        if (proxy.sni && proxy._mihomo_xhttp_download === true) {
+            proxy._auto_sni = proxy.sni;
+        }
     }
     // if (['hysteria', 'hysteria2', 'tuic'].includes(proxy.type)) {
     if (proxy.ports) {
-        proxy.ports = String(proxy.ports).replace(/\//g, ',');
+        proxy.ports = String(proxy.ports).replace(/[;/]/g, ',');
     } else {
         delete proxy.ports;
     }
@@ -1059,7 +1125,7 @@ function lastParse(proxy) {
     if (
         ['hysteria2'].includes(proxy.type) &&
         proxy.obfs &&
-        !['salamander'].includes(proxy.obfs) &&
+        !['salamander', 'gecko'].includes(proxy.obfs) &&
         !proxy['obfs-password']
     ) {
         proxy['obfs-password'] = proxy.obfs;
